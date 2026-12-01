@@ -29,6 +29,7 @@ from collections import defaultdict
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
+from .additions import ObservationRequest, set_pointing
 from .models import (  # BAD_NAME_SYMBOLS re-exported for existing imports
     BAD_NAME_SYMBOLS,  # noqa: F401
     ObservationSequence,
@@ -52,7 +53,7 @@ try:
 except ImportError:  # pragma: no cover - zoneinfo is stdlib on 3.9+
     ZoneInfo = None
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 # Third-party
 import numpy as np
@@ -685,6 +686,154 @@ class ScheduleProcessor:
         # the same routine that resets it per run, so the two cannot drift.
         self._initialize_gap_report()
 
+    # Header attribute written by ``_settings_for_header`` -> (constructor
+    # keyword, conversion from the header text). ``from_calendar`` reads them
+    # back.
+    _HEADER_SETTINGS: ClassVar[dict[str, tuple[str, Any]]] = {
+        "Sun_Min_Deg": ("sun_min", float),
+        "Moon_Min_Deg": ("moon_min", float),
+        "Earthlimb_Min_Deg": ("earthlimb_min", float),
+        "Earthlimb_Day_Min_Deg": ("earthlimb_day_min", float),
+        "Earthlimb_Night_Min_Deg": ("earthlimb_night_min", float),
+        "ST_Sun_Min_Deg": ("st_sun_min", float),
+        "ST_Moon_Min_Deg": ("st_moon_min", float),
+        "ST_Earthlimb_Min_Deg": ("st_earthlimb_min", float),
+        "Use_Dynamic_Earthlimb": ("use_dynamic_earthlimb", "bool"),
+        "Occultation_Earthlimb_Min_Deg": ("occultation_earthlimb_min", float),
+        "Occultation_Overrides": ("occultation_overrides", "list"),
+        "Earthlimb_Gap_Tolerance_Min": ("earthlimb_gap_tolerance", "number"),
+        "Earthlimb_Gap_Tolerance_Start_Buffer_Min": (
+            "earthlimb_gap_tolerance_start_buffer",
+            "number",
+        ),
+        "ST_Gap_Tolerance_Min": ("st_gap_tolerance", "number"),
+        "ST_Gap_Tolerance_Start_Buffer_Min": (
+            "st_gap_tolerance_start_buffer",
+            "number",
+        ),
+        "Max_Movement_Min": ("max_movement_minutes", "number"),
+        "Grow_By_Priority": ("grow_by_priority", "bool"),
+        "Drop_Priority0": ("drop_priority0", "bool"),
+        "Refine_Edges_To_Second": ("refine_edges_to_second", "bool"),
+        "Roll_Step_Deg": ("roll_step", float),
+        "Min_Power_Frac": ("min_power_frac", float),
+        "Use_Trace_Sweep": ("use_trace_sweep", "bool"),
+        "Trace_Contamination_Tol": ("trace_contamination_tol", float),
+        "Drop_Observations_Based_On_Trace": (
+            "drop_observations_based_on_trace",
+            "bool",
+        ),
+        "Transit_Middle_Frac": ("transit_middle_frac", float),
+        "Transit_Duration_Constraint_Min": (
+            "transit_duration_constraint_min",
+            float,
+        ),
+        "Add_High_Pri_Observations": ("add_high_pri_observations", "bool"),
+        "High_Priority_Adds_Earthlimb_Min_Deg": (
+            "high_priority_adds_earthlimb_min",
+            float,
+        ),
+        "High_Priority_Adds_Min_Duration_Min": (
+            "high_priority_adds_min_duration",
+            float,
+        ),
+        "High_Priority_Adds_Max_Duration_Min": (
+            "high_priority_adds_max_duration",
+            float,
+        ),
+        "High_Priority_Adds_Min_Observations": (
+            "high_priority_adds_min_observations",
+            int,
+        ),
+        "High_Priority_Adds_Transit_Buffer_Min": (
+            "high_priority_adds_transit_buffer_min",
+            float,
+        ),
+        "High_Priority_Adds_Exclude": ("high_priority_adds_exclude", "list"),
+    }
+
+    @classmethod
+    def from_calendar(
+        cls, calendar: ScienceCalendar, **overrides: Any
+    ) -> "ScheduleProcessor":
+        """A processor configured as the run that wrote ``calendar``.
+
+        A short-term calendar's header records the TLE, the keepouts and
+        tolerances it was built under (see ``_settings_for_header``) and its
+        window (``Valid_From`` .. ``Expires``). This builds a processor from
+        them, so later passes over that calendar (``add_observations``)
+        judge visibility exactly as the original run did.
+
+        The header does not record everything: the payload overrides, the
+        overhead and VITL settings and ``target_list_dir`` take their
+        defaults unless given in ``overrides``. ``Transit_Constraint`` True
+        in the header without a ``target_list_dir`` here leaves the transit
+        constraint off, with a warning.
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+            A calendar parsed from a short-term scheduler output.
+        **overrides
+            Constructor keywords that replace the header's value (or add one
+            the header does not carry), e.g. ``target_list_dir``.
+
+        Returns
+        -------
+        ScheduleProcessor
+            With ``window_start`` and ``window_end`` set to the calendar's.
+
+        Raises
+        ------
+        ValueError
+            If the calendar header has no TLE, i.e. it was not written by the
+            short-term scheduler.
+        """
+        metadata = calendar.metadata or {}
+        if not metadata.get("tle_line1") or not metadata.get("tle_line2"):
+            raise ValueError(
+                "The calendar header has no TLE_Line1/TLE_Line2: it is not a "
+                "short-term scheduler calendar."
+            )
+        settings = metadata.get("scheduler_settings") or {}
+
+        def convert(text: str, kind: Any) -> Any:
+            text = str(text).strip()
+            if kind == "bool":
+                return text.lower() == "true"
+            if kind == "list":
+                return [name for name in text.split(",") if name]
+            if kind == "number":
+                value = float(text)
+                return int(value) if value.is_integer() else value
+            return kind(text)
+
+        kwargs: dict[str, Any] = {}
+        for name, text in settings.items():
+            if name in cls._HEADER_SETTINGS:
+                keyword, kind = cls._HEADER_SETTINGS[name]
+                kwargs[keyword] = convert(text, kind)
+        if "Trace_NIRDA_ROI" in settings:
+            roi_x, roi_y = str(settings["Trace_NIRDA_ROI"]).lower().split("x")
+            kwargs["nirda_roi_x"], kwargs["nirda_roi_y"] = int(roi_x), int(
+                roi_y
+            )
+        kwargs.update(overrides)
+
+        processor = cls(metadata["tle_line1"], metadata["tle_line2"], **kwargs)
+        if (
+            str(settings.get("Transit_Constraint", "")).lower() == "true"
+            and not processor.transit_ephemerides
+        ):
+            warnings.warn(
+                "The calendar was built with the transit constraint, which "
+                "needs target_list_dir; it is off here.",
+                stacklevel=2,
+            )
+        processor.window_start = Time(metadata["valid_from"], scale="utc")
+        processor.window_end = Time(metadata["expires"], scale="utc")
+        return processor
+
     def process_calendar(
         self,
         calendar: ScienceCalendar,
@@ -828,50 +977,83 @@ class ScheduleProcessor:
         # Generate comprehensive report
         self._finalize_gap_report()
 
+        return self._validate_and_stamp(
+            processed_calendar, self._settings_for_header()
+        )
+
+    def _validate_and_stamp(
+        self,
+        calendar: ScienceCalendar,
+        settings: dict[str, str],
+        already_invalid: bool = False,
+    ) -> ScienceCalendar:
+        """Run the validators and write the delivery metadata.
+
+        The last step of a run (``process_calendar``,
+        ``add_observations``): every validator is run for its report and a
+        compact summary printed, then the header metadata is replaced:
+        window, TLE, creation time, a new delivery id, totals, status and
+        ``settings``.
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+            The finished calendar; its ``metadata`` is replaced.
+        settings : dict
+            Header attributes recording the scheduler settings.
+        already_invalid : bool, optional
+            Mark the calendar INVALID even without an error in this run
+            (one it was built from was INVALID).
+
+        Returns
+        -------
+        ScienceCalendar
+            The same calendar.
+        """
         # The validators are run for the report, not for the verdict. Under
         # the gap tolerances a healthy calendar legitimately contains
         # keepout violations, and merging can absorb one deliberately.
         validation_counts: dict[str, int] = {}
 
         target_issues = self.validate_target_names(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         if target_issues:
             validation_counts["target_name"] = len(target_issues)
 
-        vis_issues = self.validate_visibility(
-            processed_calendar, report_issues=False
-        )
+        vis_issues = self.validate_visibility(calendar, report_issues=False)
         if vis_issues:
             validation_counts["visibility"] = len(vis_issues)
 
         payload_issues = self.validate_payload_exposures(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         if payload_issues:
             validation_counts["payload_exposure"] = len(payload_issues)
 
         overlap_issues = self.validate_no_overlaps_astropy(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         if overlap_issues:
             validation_counts["overlap"] = len(overlap_issues)
 
         timing_result = self.validate_sequence_timing(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         timing_total = timing_result["timing_summary"]["total_issues"]
         if timing_total > 0:
             validation_counts["sequence_timing"] = timing_total
 
         roll_issues = self.validate_roll_consistency(
-            processed_calendar, report_issues=False
+            calendar, report_issues=False
         )
         if roll_issues:
             validation_counts["roll_consistency"] = len(roll_issues)
 
         error_count = self.run_error_count
-        calendar_status = "INVALID" if error_count else "VALID"
+        calendar_status = (
+            "INVALID" if error_count or already_invalid else "VALID"
+        )
 
         # Print compact validation summary
         if validation_counts:
@@ -892,7 +1074,7 @@ class ScheduleProcessor:
                 f"(0 issues, {error_count} error(s)) ---\n"
             )
 
-        new_metadata = copy.deepcopy(processed_calendar.metadata)
+        new_metadata = copy.deepcopy(calendar.metadata)
         new_metadata.update(
             {
                 "valid_from": self.window_start.isot,
@@ -901,19 +1083,19 @@ class ScheduleProcessor:
                 "tle_line2": self.tle_line2,
                 "created": Time.now().isot,
                 "delivery_id": str(uuid.uuid4()),
-                "total_visits": len(processed_calendar.visits),
+                "total_visits": len(calendar.visits),
                 "total_sequences": sum(
-                    len(visit.sequences) for visit in processed_calendar.visits
+                    len(visit.sequences) for visit in calendar.visits
                 ),
                 "calendar_status": calendar_status,
-                "scheduler_settings": self._settings_for_header(),
+                "scheduler_settings": settings,
             }
         )
 
         # Attach updated metadata to the processed calendar
-        processed_calendar.metadata = new_metadata
+        calendar.metadata = new_metadata
 
-        return processed_calendar
+        return calendar
 
     def _mark_main_targets(
         self, calendar: ScienceCalendar
@@ -1153,6 +1335,100 @@ class ScheduleProcessor:
     # ------------------------------------------------------------------
     # High-priority additions in free time
     # ------------------------------------------------------------------
+    def _idle_layout(self, calendar: ScienceCalendar) -> dict[str, Any]:
+        """Which minutes of the window are taken, and by what.
+
+        The window is cut into whole minutes from ``window_start``; minute
+        ``i`` is ``[times[i], times[i + 1])``. An observation takes every
+        minute it touches, sub-minute edges included.
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+            The calendar whose observations take minutes.
+
+        Returns
+        -------
+        dict
+            ``times`` (every minute edge), ``n_minutes``, ``originals``
+            (``(visit, sequence)`` in start order), ``spans`` (each one's
+            first and past-last minute), ``occupied`` (per minute),
+            ``before`` and ``after`` (per minute, the index into
+            ``originals`` of the observation before it and the one after it,
+            -1 for none) and ``visit_before`` / ``visit_after`` (the same as
+            positions in ``calendar.visits``).
+        """
+        window_start = self.window_start
+        n_minutes = int(
+            np.floor((self.window_end - window_start).to_value(u.min) + 1e-6)
+        )
+        # Every minute edge, so minute i is [times[i], times[i + 1]).
+        times = window_start + np.arange(n_minutes + 1) * u.min
+
+        originals = sorted(
+            (
+                (visit, seq)
+                for visit in calendar.visits
+                for seq in visit.sequences
+            ),
+            key=lambda pair: pair[1].start_time,
+        )
+        spans = np.array(
+            [
+                (
+                    int(
+                        np.floor(
+                            (seq.start_time - window_start).to_value(u.min)
+                            + 1e-6
+                        )
+                    ),
+                    int(
+                        np.ceil(
+                            (seq.stop_time - window_start).to_value(u.min)
+                            - 1e-6
+                        )
+                    ),
+                )
+                for _, seq in originals
+            ],
+            dtype=int,
+        ).reshape(-1, 2)
+        occupied = np.zeros(n_minutes, dtype=bool)
+        for first, last in spans:
+            occupied[max(first, 0) : max(min(last, n_minutes), 0)] = True
+
+        minute_index = np.arange(n_minutes)
+        before = (
+            np.searchsorted(
+                np.maximum.accumulate(spans[:, 1]) if len(spans) else [],
+                minute_index,
+                side="right",
+            )
+            - 1
+        )
+        after = np.searchsorted(spans[:, 0], minute_index + 1, side="left")
+        after[after >= len(originals)] = -1
+        position = {id(visit): k for k, visit in enumerate(calendar.visits)}
+        visit_before = np.array(
+            [-1 if k < 0 else position[id(originals[k][0])] for k in before],
+            dtype=int,
+        )
+        visit_after = np.array(
+            [-1 if k < 0 else position[id(originals[k][0])] for k in after],
+            dtype=int,
+        )
+        return {
+            "times": times,
+            "n_minutes": n_minutes,
+            "originals": originals,
+            "spans": spans,
+            "occupied": occupied,
+            "before": before,
+            "after": after,
+            "visit_before": visit_before,
+            "visit_after": visit_after,
+        }
+
     def _add_high_priority_observations(
         self, calendar: ScienceCalendar
     ) -> ScienceCalendar:
@@ -1207,72 +1483,16 @@ class ScheduleProcessor:
             The same calendar.
         """
         window_start = self.window_start
-        n_minutes = int(
-            np.floor((self.window_end - window_start).to_value(u.min) + 1e-6)
-        )
-        # Every minute edge, so minute i is [times[i], times[i + 1]).
-        times = window_start + np.arange(n_minutes + 1) * u.min
         min_length = int(np.ceil(self.high_priority_adds_min_duration - 1e-9))
         max_length = int(np.floor(self.high_priority_adds_max_duration + 1e-9))
-
-        # The observations already scheduled, in time order, with the
-        # minutes each touches (sub-minute edges included).
-        originals = sorted(
-            (
-                (visit, seq)
-                for visit in calendar.visits
-                for seq in visit.sequences
-            ),
-            key=lambda pair: pair[1].start_time,
-        )
-        spans = np.array(
-            [
-                (
-                    int(
-                        np.floor(
-                            (seq.start_time - window_start).to_value(u.min)
-                            + 1e-6
-                        )
-                    ),
-                    int(
-                        np.ceil(
-                            (seq.stop_time - window_start).to_value(u.min)
-                            - 1e-6
-                        )
-                    ),
-                )
-                for _, seq in originals
-            ],
-            dtype=int,
-        ).reshape(-1, 2)
-        occupied = np.zeros(n_minutes, dtype=bool)
-        for first, last in spans:
-            occupied[max(first, 0) : max(min(last, n_minutes), 0)] = True
-
-        # For every minute, the observation before it and the one after it
-        # (indices into ``originals``, -1 for none). An addition joins one
-        # of those two visits, so it must be visible at the roll its target
-        # flies in either.
+        layout = self._idle_layout(calendar)
+        times, n_minutes = layout["times"], layout["n_minutes"]
+        originals, spans = layout["originals"], layout["spans"]
+        occupied = layout["occupied"]
+        before, after = layout["before"], layout["after"]
+        visit_before = layout["visit_before"]
+        visit_after = layout["visit_after"]
         minute_index = np.arange(n_minutes)
-        before = (
-            np.searchsorted(
-                np.maximum.accumulate(spans[:, 1]) if len(spans) else [],
-                minute_index,
-                side="right",
-            )
-            - 1
-        )
-        after = np.searchsorted(spans[:, 0], minute_index + 1, side="left")
-        after[after >= len(originals)] = -1
-        position = {id(visit): k for k, visit in enumerate(calendar.visits)}
-        visit_before = np.array(
-            [-1 if k < 0 else position[id(originals[k][0])] for k in before],
-            dtype=int,
-        )
-        visit_after = np.array(
-            [-1 if k < 0 else position[id(originals[k][0])] for k in after],
-            dtype=int,
-        )
 
         def _roll_in(target, visit, template):
             # One roll per target per visit: the one it already flies there.
@@ -1514,6 +1734,689 @@ class ScheduleProcessor:
             f"{added_minutes} min, in {added_visits} existing visit(s)."
         )
         return calendar
+
+    def start_run_log(
+        self,
+        calendar: ScienceCalendar,
+        log_path: Any | None = None,
+        verbose: bool = False,
+    ) -> logging.Logger:
+        """Start the run log ahead of :meth:`add_observations`.
+
+        So a caller's own messages (``processor.logger``) land in the same
+        ``.log`` / ``.errors.log`` files as the run's, ahead of them. The
+        files are named after ``log_path``, else the calendar's
+        ``source_path``; see :meth:`process_calendar`.
+
+        Returns
+        -------
+        logging.Logger
+            ``self.logger``.
+        """
+        self._setup_run_logging(calendar, verbose, log_path)
+        return self.logger
+
+    def add_observations(
+        self,
+        calendar: ScienceCalendar,
+        requests: list[ObservationRequest],
+        replace_priority0: bool = False,
+        log_path: Any | None = None,
+        verbose: bool = False,
+    ) -> ScienceCalendar:
+        """Add observations to the idle time of a finished calendar.
+
+        For targets of opportunity and the like: ``calendar`` is a
+        short-term calendar this scheduler already delivered, typically with
+        the processor built by :meth:`from_calendar`, so visibility is judged
+        as it was then. Nothing already scheduled moves, except priority-0
+        observations under ``replace_priority0``.
+
+        Every requested target flies the standard keepouts: its name joins
+        ``occultation_overrides``. Requests are served in order, so an
+        earlier one takes contested time. For each request, each of its
+        windows in turn:
+
+        - The roll: one roll for the window, from the roll search
+          (``optimize_roll`` with ``roll_step`` and ``min_power_frac``) over
+          the window's usable minutes, at the target's position at the
+          window's midpoint.
+        - The slots: each run of usable minutes is split at the gaps the gap
+          tolerances do not cover (``_is_gap_tolerable``, as the scheduler
+          trims), dark ends are removed, and it is cut into equal parts no
+          longer than ``max_duration_min``, each starting at the first
+          minute that clears the start buffers
+          (``_start_buffer_requirements``). Parts shorter than
+          ``min_duration_min`` (or ``min_sequence_duration``) are dropped.
+        - The selection: at most ``max_observations_per_window``, the longest
+          first (then the one taking the fewest priority-0 minutes, then the
+          earliest). Fewer than ``min_observations_per_window`` is an error.
+        - Each observation joins an existing visit, so the calendar stays in
+          time order: the visit of a priority-0 observation it replaces,
+          otherwise the visit it falls in, otherwise the visit before or
+          after it, whichever is closer (the one before on a tie). Where that
+          visit already flies the target at another roll, the observation
+          takes that roll if the target stays visible at it throughout, and
+          is dropped with a warning if not. It is ``VisitMain`` only when its
+          visit had no main target before this call (the first requested
+          target to join it).
+
+        Minutes are usable when idle, and with ``replace_priority0`` also
+        when only a priority-0 observation (not one added here) has them.
+        That observation is cut around the new one: a remaining part under
+        ``min_sequence_duration`` (8 min), or one after the new observation
+        that never opens cleanly, is dropped, and a priority 0 left with a
+        part on each side is split in two. Each change is a warning naming
+        the target and the time.
+
+        Then, with ``refine_edges_to_second``, the added observations get the
+        1 s edge pass; every observation added or cut gets its payload
+        counts (``SC_Integrations``, ``NumTotalFramesRequested``, the VITL
+        reset); the ids are renumbered; and the validators and header are
+        written as at the end of :meth:`process_calendar`. The header keeps
+        the calendar's scheduler settings, with the new
+        ``Occultation_Overrides``.
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+            Short-term calendar to add to; not modified.
+        requests : list of ObservationRequest
+            What to add, in priority order.
+        replace_priority0 : bool, optional
+            Let the additions take minutes from priority-0 observations
+            (default False: idle time only).
+        log_path : str or Path, optional
+            Base path for the ``.log`` and ``.errors.log`` files. Without
+            it, a log already started with :meth:`start_run_log` is
+            continued, or else one is started at the calendar's
+            ``source_path``.
+        verbose : bool, optional
+            Echo INFO messages to the console.
+
+        Returns
+        -------
+        ScienceCalendar
+            A new calendar. ``self.added_observations`` lists, per window
+            served, a dict with ``target``, ``window``, ``observations``,
+            ``minutes`` and ``visits``.
+
+        Raises
+        ------
+        ValueError
+            If a window ends with fewer observations than its request's
+            ``min_observations_per_window``.
+        """
+        if log_path is not None or getattr(self, "logger", None) is None:
+            self._setup_run_logging(calendar, verbose, log_path)
+        self._initialize_gap_report()
+        self._analyze_original_calendar(calendar)
+        was_invalid = (
+            str((calendar.metadata or {}).get("calendar_status", "")).upper()
+            == "INVALID"
+        )
+        result = deepcopy(calendar)
+
+        # Requested targets keep the standard keepouts though never main.
+        overrides = list(self.occultation_overrides or [])
+        for request in requests:
+            if self._clean_name(request.target) not in {
+                self._clean_name(name) for name in overrides
+            }:
+                overrides.append(request.target)
+        self.occultation_overrides = overrides
+        self._occultation_override_names = frozenset(
+            self._clean_name(name) for name in overrides
+        )
+
+        state: dict[str, Any] = {
+            "had_main": {
+                id(visit)
+                for visit in result.visits
+                if any(seq.is_main for seq in visit.sequences)
+            },
+            "added": [],
+            "changed": [],
+            "number": 0,
+        }
+        self.added_observations = []
+        for request in requests:
+            for window in request.windows:
+                self._add_request_window(
+                    result, request, window, replace_priority0, state
+                )
+
+        result.visits = [visit for visit in result.visits if visit.sequences]
+        added = {id(seq) for seq in state["added"]}
+        if getattr(self, "refine_edges_to_second", False) and added:
+            self._refine_edges_to_second(result, {}, only=added)
+
+        # Payload counts for every observation added or cut here.
+        changed = added | {id(seq) for seq in state["changed"]}
+        for visit in result.visits:
+            for seq in visit.sequences:
+                if id(seq) in changed:
+                    self._update_payload_parameters_sequence(
+                        seq, visit_id=visit.id
+                    )
+
+        self._renumber_ids(result, verbose)
+
+        # One line per window served, on the final times and ids.
+        visit_of = {
+            id(seq): visit.id
+            for visit in result.visits
+            for seq in visit.sequences
+        }
+        for entry in self.added_observations:
+            kept = [s for s in entry.pop("sequences") if id(s) in visit_of]
+            entry["observations"] = len(kept)
+            entry["minutes"] = sum(s.duration.sec for s in kept) / 60.0
+            entry["visits"] = list(
+                dict.fromkeys(visit_of[id(s)] for s in kept)
+            )
+            self._print(
+                f"ADD: {entry['target']} window "
+                f"{entry['window'][0].isot[:16]} to "
+                f"{entry['window'][1].isot[:16]}: visit of "
+                f"{entry['observations']} observation(s), "
+                f"{entry['minutes']:.1f} min"
+                + (
+                    f", in visit(s) {', '.join(entry['visits'])}"
+                    if entry["visits"]
+                    else ""
+                )
+                + "."
+            )
+        self._analyze_processed_calendar(result)
+        self._finalize_gap_report()
+        summary = self.gap_report["processing_summary"]
+        summary["requested_added_observations"] = sum(
+            entry["observations"] for entry in self.added_observations
+        )
+        summary["requested_added_minutes"] = round(
+            sum(entry["minutes"] for entry in self.added_observations), 1
+        )
+        self._print(
+            f"Added observations: {summary['requested_added_observations']} "
+            f"in {len(self.added_observations)} window(s), "
+            f"{summary['requested_added_minutes']} min."
+        )
+
+        settings = dict(
+            (calendar.metadata or {}).get("scheduler_settings") or {}
+        )
+        settings["Occultation_Overrides"] = ",".join(overrides)
+        return self._validate_and_stamp(
+            result, settings, already_invalid=was_invalid
+        )
+
+    def _add_request_window(
+        self,
+        calendar: ScienceCalendar,
+        request: ObservationRequest,
+        window: tuple[Time, Time],
+        replace_priority0: bool,
+        state: dict[str, Any],
+    ) -> None:
+        """Place one request's observations in one of its windows.
+
+        See :meth:`add_observations`; ``state`` carries what earlier windows
+        did (``had_main``, ``added``, ``changed``, ``number``).
+        """
+        layout = self._idle_layout(calendar)
+        times, n_minutes = layout["times"], layout["n_minutes"]
+        originals, spans = layout["originals"], layout["spans"]
+        label = (
+            f"{request.target} window {window[0].isot[:16]} to "
+            f"{window[1].isot[:16]}"
+        )
+        first = max(
+            0,
+            int(
+                np.ceil((window[0] - self.window_start).to_value(u.min) - 1e-6)
+            ),
+        )
+        last = min(
+            n_minutes,
+            int(
+                np.floor(
+                    (window[1] - self.window_start).to_value(u.min) + 1e-6
+                )
+            ),
+        )
+
+        # Minutes this request may use, and which of them a priority 0 has.
+        protected = {id(seq) for seq in state["added"]}
+        blocked = np.zeros(n_minutes, dtype=bool)
+        priority0 = np.zeros(n_minutes, dtype=bool)
+        for (_, seq), (a, b) in zip(originals, spans):
+            a, b = max(a, 0), max(min(b, n_minutes), 0)
+            if (
+                replace_priority0
+                and int(seq.priority or 0) == 0
+                and id(seq) not in protected
+            ):
+                priority0[a:b] = True
+            else:
+                blocked[a:b] = True
+        usable = ~blocked
+
+        def _host(start: int, stop: int) -> Visit | None:
+            # A replaced priority 0's visit, else the visit the minutes are
+            # in, else the closer of the visits before and after them.
+            for (visit, seq), (a, b) in zip(originals, spans):
+                if (
+                    a < stop
+                    and b > start
+                    and int(seq.priority or 0) == 0
+                    and id(seq) not in protected
+                ):
+                    return visit
+            prev_k = int(layout["before"][start])
+            next_k = int(layout["after"][stop - 1])
+            if prev_k < 0 and next_k < 0:
+                return None
+            if next_k < 0:
+                return originals[prev_k][0]
+            if prev_k < 0:
+                return originals[next_k][0]
+            closer_before = start - spans[prev_k, 1] <= spans[next_k, 0] - stop
+            return originals[prev_k if closer_before else next_k][0]
+
+        def _roll_in(visit: Visit | None) -> float | None:
+            # One roll per target per visit: the one it flies there already.
+            for seq in visit.sequences if visit is not None else ():
+                if self._clean_name(seq.target) == self._clean_name(
+                    request.target
+                ):
+                    return seq.roll
+            return None
+
+        slots: list[tuple[int, int, float | None]] = []
+        if last > first and usable[first:last].any():
+            middle = window[0] + (window[1] - window[0]) / 2
+            coord = request.coordinates(middle).reshape(-1)[0]
+            minutes = times[first:last]
+            candidate = usable[first:last]
+            # The roll each usable minute would fly: its visit's roll for
+            # the target when that visit has it, else one searched for over
+            # the window's other usable minutes.
+            rolls = np.full(last - first, np.nan)
+            for m in np.flatnonzero(candidate):
+                existing = _roll_in(_host(first + m, first + m + 1))
+                if existing is not None:
+                    rolls[m] = existing
+            searched = candidate & np.isnan(rolls)
+            if searched.any():
+                roll = self._request_roll(coord, minutes[searched], label)
+                if roll is not None:
+                    rolls[searched] = roll
+            min_length = int(
+                np.ceil(
+                    max(
+                        request.min_duration_min,
+                        self.min_sequence_duration.sec / 60.0,
+                    )
+                    - 1e-9
+                )
+            )
+            max_length = (
+                None
+                if request.max_duration_min is None
+                else int(np.floor(request.max_duration_min + 1e-9))
+            )
+            slots = [
+                (first + a, first + b, roll)
+                for a, b, roll in self._request_slots(
+                    request,
+                    coord,
+                    minutes,
+                    candidate,
+                    rolls,
+                    min_length,
+                    max_length,
+                )
+            ]
+
+        placed = [
+            (
+                start,
+                stop,
+                _host(start, stop),
+                roll,
+                int(priority0[start:stop].sum()),
+            )
+            for start, stop, roll in slots
+        ]
+
+        maximum = request.max_observations_per_window
+        if maximum is not None and len(placed) > maximum:
+            placed = sorted(
+                placed, key=lambda item: (item[0] - item[1], item[4], item[0])
+            )[:maximum]
+            placed.sort(key=lambda item: item[0])
+        minimum = request.min_observations_per_window
+        if minimum is not None and len(placed) < minimum:
+            message = (
+                f"ADD: {label}: {len(placed)} observation(s) fit, under "
+                f"min_observations_per_window={minimum}."
+            )
+            self._print(f"ERROR: {message}")
+            raise ValueError(message)
+
+        first_added = len(state["added"])
+        for start, stop, host, slot_roll, taken in placed:
+            state["number"] += 1
+            seq = ObservationSequence(
+                id=f"N{state['number']:03d}",
+                target=request.target,
+                priority=int(request.priority),
+                start_time=times[start],
+                stop_time=times[stop],
+                ra=0.0,
+                dec=0.0,
+                payload_params={
+                    key: deepcopy(element)
+                    for key, element in request.payload_params.items()
+                },
+                roll=slot_roll,
+            )
+            set_pointing(
+                seq,
+                request.coordinates(
+                    times[start] + (times[stop] - times[start]) / 2
+                ),
+            )
+            if host is None:
+                host = Visit(id=f"N{state['number']:03d}", sequences=[])
+                calendar.visits.append(host)
+            if id(host) not in state["had_main"] and not any(
+                s.is_main for s in host.sequences
+            ):
+                seq.is_main = True
+            if taken:
+                self._replace_priority0(calendar, seq, state)
+            host.sequences.append(seq)
+            host.sequences.sort(key=lambda s: s.start_time)
+            state["added"].append(seq)
+            self._print(
+                f"{self._seq_prefix(host.id, seq)} | ADD: {stop - start} min, "
+                f"priority {seq.priority}, joined visit {host.id}"
+                + (
+                    ""
+                    if slot_roll is None
+                    else f" at roll {slot_roll:.1f} deg"
+                )
+                + (" (VisitMain)" if seq.is_main else "")
+                + "."
+            )
+        # A visit whose only priority 0 was replaced is left empty.
+        calendar.visits = [
+            visit for visit in calendar.visits if visit.sequences
+        ]
+        calendar.visits.sort(key=lambda visit: visit.start_time)
+
+        self.added_observations.append(
+            {
+                "target": request.target,
+                "window": window,
+                "sequences": state["added"][first_added:],
+            }
+        )
+
+    def _request_roll(
+        self, coord: SkyCoord, times: Any, label: str
+    ) -> float | None:
+        """The roll the search picks for ``coord`` over ``times``.
+
+        None when ``times`` is empty or no roll sees the target. A roll
+        failing the NIRDA trace check is kept, with a warning.
+        """
+        if len(times) == 0:
+            return None
+        result = self.visibility.get_visibility(
+            coord,
+            times,
+            optimize_roll=True,
+            roll_step=self.roll_step * u.deg,
+            min_power_frac=self.min_power_frac,
+        )
+        roll = float(np.atleast_1d(result["roll_deg"])[0])
+        if not np.isfinite(roll):
+            return None
+        if not bool(np.atleast_1d(result.get("trace_ok", True))[0]):
+            self._print(
+                f"WARNING: ADD: {label}: roll {roll:.1f} deg fails the NIRDA "
+                "trace check (no passing roll sees the target); kept."
+            )
+        return roll
+
+    def _request_slots(
+        self,
+        request: ObservationRequest,
+        coord: SkyCoord,
+        times: Any,
+        usable: np.ndarray,
+        rolls: np.ndarray,
+        min_length: int,
+        max_length: int | None,
+    ) -> list[tuple[int, int, float | None]]:
+        """Observations that fit the usable runs of one window.
+
+        ``times`` are the window's minute starts; ``usable`` and ``rolls``
+        (NaN for no roll) are per minute. Each run of usable minutes at one
+        roll is judged at that roll: split at its intolerable gaps, its dark
+        ends removed, and cut into parts that open cleanly (start buffers)
+        and are ``min_length`` to ``max_length`` minutes long.
+
+        Returns
+        -------
+        list of (int, int, float or None)
+            ``[start, stop)`` minute indices into ``times`` and the roll, in
+            time order.
+        """
+        key = np.where(np.isnan(rolls), -1e9, rolls)
+        change = np.r_[True, (np.diff(key) != 0) | ~usable[1:] | ~usable[:-1]]
+        checks: dict[float, tuple] = {}
+        slots: list[tuple[int, int, float | None]] = []
+        for a in np.flatnonzero(change & usable):
+            b = a + 1
+            while b < len(usable) and not change[b]:
+                b += 1
+            roll = None if np.isnan(rolls[a]) else float(rolls[a])
+            if key[a] not in checks:
+                probe = ObservationSequence(
+                    id="probe",
+                    target=request.target,
+                    priority=int(request.priority),
+                    start_time=times[0],
+                    stop_time=times[-1],
+                    ra=float(coord.ra.deg),
+                    dec=float(coord.dec.deg),
+                    payload_params={},
+                    roll=roll,
+                )
+                model = self._visibility_for(probe)
+                visible = np.asarray(
+                    model.get_visibility(
+                        coord,
+                        times,
+                        roll=None if roll is None else roll * u.deg,
+                    )["visible"],
+                    dtype=bool,
+                )
+                checks[key[a]] = (
+                    model,
+                    visible,
+                    self._start_buffer_requirements(probe, times, coord),
+                )
+            model, visible, requirements = checks[key[a]]
+            seen = visible[a:b]
+            if not seen.any():
+                continue
+            gaps = self._find_nonvisible_gaps(seen)
+            # A gap at either end of the run is not inside an observation.
+            tolerable = [
+                0 < gap_start
+                and gap_end < len(seen)
+                and self._is_gap_tolerable(
+                    coord,
+                    times[a:b],
+                    gap_start,
+                    gap_end - gap_start,
+                    roll=roll,
+                    visibility=model,
+                )
+                for gap_start, gap_end in gaps
+            ]
+            segment_start = 0
+            segments = []
+            for (gap_start, gap_end), ok in zip(gaps, tolerable):
+                if not ok:
+                    if gap_start > segment_start:
+                        segments.append((segment_start, gap_start))
+                    segment_start = gap_end
+            if segment_start < len(seen):
+                segments.append((segment_start, len(seen)))
+            for start, stop in segments:
+                slots.extend(
+                    (part_start, part_stop, roll)
+                    for part_start, part_stop in self._split_slot(
+                        int(a + start),
+                        int(a + stop),
+                        visible,
+                        requirements,
+                        min_length,
+                        max_length,
+                    )
+                )
+        return slots
+
+    def _split_slot(
+        self,
+        start: int,
+        stop: int,
+        visible: np.ndarray,
+        requirements: list[tuple[str, int, np.ndarray]],
+        min_length: int,
+        max_length: int | None,
+    ) -> list[tuple[int, int]]:
+        """Cut ``[start, stop)`` into observations that open cleanly.
+
+        Each part starts at the first visible minute that clears the start
+        buffers, is at most ``max_length`` long (the stretch left is shared
+        out equally) and ends on a visible minute; one under ``min_length``
+        is dropped.
+        """
+        parts = []
+        while start < stop:
+            # Walk the start to a visible minute clearing every buffer.
+            while start < stop:
+                offset = (
+                    self._first_clean_start(
+                        [
+                            (name, buffer, ok[start:stop])
+                            for name, buffer, ok in requirements
+                        ],
+                        stop - start,
+                    )
+                    if requirements
+                    else 0
+                )
+                if offset is None:
+                    return parts
+                start += offset
+                if start < stop and not visible[start]:
+                    start += 1
+                    continue
+                break
+            remaining = stop - start
+            if remaining < min_length:
+                return parts
+            end = stop
+            if max_length is not None and remaining > max_length:
+                pieces = int(np.ceil(remaining / max_length))
+                end = start + int(np.ceil(remaining / pieces))
+            tail = end
+            while tail > start and not visible[tail - 1]:
+                tail -= 1
+            if tail - start >= min_length:
+                parts.append((start, tail))
+            start = end
+        return parts
+
+    def _replace_priority0(
+        self,
+        calendar: ScienceCalendar,
+        new: ObservationSequence,
+        state: dict[str, Any],
+    ) -> None:
+        """Cut every priority 0 the ``new`` observation overlaps around it.
+
+        See :meth:`add_observations`. The parts left are recorded in
+        ``state["changed"]`` for their payload counts.
+        """
+        protected = {id(seq) for seq in state["added"]}
+        for visit in calendar.visits:
+            for seq in list(visit.sequences):
+                if (
+                    int(seq.priority or 0) != 0
+                    or id(seq) in protected
+                    or seq.stop_time <= new.start_time
+                    or seq.start_time >= new.stop_time
+                ):
+                    continue
+                what = (
+                    f"{seq.target} (visit {visit.id}, observation {seq.id}, "
+                    f"{seq.start_time.isot[:19]} to "
+                    f"{seq.stop_time.isot[:19]})"
+                )
+                parts = []
+                if seq.start_time < new.start_time:
+                    parts.append((seq.start_time, new.start_time))
+                if seq.stop_time > new.stop_time:
+                    after = new.stop_time
+                    n_mins = int(np.rint((seq.stop_time - after).sec / 60.0))
+                    coord = SkyCoord(seq.ra, seq.dec, frame="icrs", unit="deg")
+                    requirements = self._start_buffer_requirements(
+                        seq, after + np.arange(max(n_mins, 1)) * u.min, coord
+                    )
+                    offset = (
+                        self._first_clean_start(requirements, n_mins)
+                        if requirements
+                        else 0
+                    )
+                    if offset is not None:
+                        parts.append((after + offset * u.min, seq.stop_time))
+                parts = [
+                    (a, b)
+                    for a, b in parts
+                    if not self._below_minimum_duration(b - a)
+                ]
+                visit.sequences.remove(seq)
+                if not parts:
+                    self._print(
+                        f"WARNING: REPLACE PRIORITY 0: {what} dropped for "
+                        f"{new.target} at {new.start_time.isot[:19]}."
+                    )
+                    continue
+                for index, (a, b) in enumerate(parts):
+                    piece = seq.copy()
+                    if index:
+                        piece.id = f"{seq.id}b"
+                    piece.start_time, piece.stop_time = a, b
+                    visit.sequences.append(piece)
+                    state["changed"].append(piece)
+                visit.sequences.sort(key=lambda s: s.start_time)
+                kept = " and ".join(
+                    f"{a.isot[11:19]} to {b.isot[11:19]}" for a, b in parts
+                )
+                self._print(
+                    f"WARNING: REPLACE PRIORITY 0: {what} truncated to "
+                    f"{kept} for {new.target} at "
+                    f"{new.start_time.isot[:19]}."
+                )
 
     # Tolerances used when deciding whether two sequences can be merged.
     _MERGE_ADJACENCY_TOL_SEC = 1.0  # max stop-to-start gap (seconds)
@@ -3438,6 +4341,7 @@ class ScheduleProcessor:
         calendar: ScienceCalendar,
         original_timing: dict[Any, Any],
         added_only: bool = False,
+        only: Any = None,
     ) -> ScienceCalendar:
         """Move each start and stop to the second visibility puts it at.
 
@@ -3479,6 +4383,9 @@ class ScheduleProcessor:
             Refine only high-priority additions (``is_added``); every other
             observation still bounds its neighbors but is not moved, as it
             was refined already. Default False.
+        only : collection of int, optional
+            Like ``added_only``, for the observations whose ``id()`` is in
+            it (``add_observations``). Default None, every observation.
 
         Returns
         -------
@@ -3508,6 +4415,8 @@ class ScheduleProcessor:
             )
         ):
             if added_only and not getattr(seq, "is_added", False):
+                continue
+            if only is not None and id(seq) not in only:
                 continue
             start, stop = seq.start_time, seq.stop_time
             coord = SkyCoord(seq.ra, seq.dec, frame="icrs", unit="deg")
@@ -3653,7 +4562,8 @@ class ScheduleProcessor:
         ) + len(dropped)
         self._print(
             f"Refined edges to the second"
-            f"{' (high-priority additions)' if added_only else ''}: "
+            f"{' (high-priority additions)' if added_only else ''}"
+            f"{' (added observations)' if only is not None else ''}: "
             f"{moved_in} boundaries pulled in "
             f"({seconds_in} s), {moved_out} pushed out ({seconds_out} s), "
             f"{len(dropped)} priority-0 observation(s) dropped."

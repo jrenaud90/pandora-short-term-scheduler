@@ -1,3 +1,10 @@
+## v1.7.1 (unreleased)
+- New `docs/ToO_adder.py` (inputs) and `docs/ToO_helpers.py`: add targets of opportunity to the free time of a finished short-term calendar and write the next revision (`-R004` -> `-R005`, else `_R001`) with its logs, `.diag` and plots. Visit windows are given, one per transit, or spread evenly; `replace_pri0` lets ToOs take priority-0 time.
+- `parse_science_calendar` reads a short-term header's TLE, status and scheduler settings (`metadata["scheduler_settings"]`); new `ScheduleProcessor.from_calendar()` rebuilds the processor from them.
+- New `ScheduleProcessor.add_observations()` with `additions.ObservationRequest`: places observations in idle time under the header's keepouts, gap tolerances and start buffers, one roll per target per visit, each joining an existing visit; ToOs fly the standard keepouts (added to `Occultation_Overrides`) and are `VisitMain` only where a visit had none.
+- New `shortschedule.targets`: solar system bodies via JPL Horizons; stars via SIMBAD (with proper motion); transit ephemerides via the NASA Exoplanet Archive; transit windows. Needs network access.
+- Refactors: `_idle_layout` (shared with the high-priority additions), `_validate_and_stamp` (end of a run), `_refine_edges_to_second(only=...)`.
+
 ## v1.7.0 (2026-11-19)
 - **Breaking:** `priority_0_earthlimb_min` is renamed `occultation_earthlimb_min` (the old keyword raises `TypeError`) and now applies to every target except its visit's main target, whatever its priority. Also renamed: `priority_0_visibility` -> `occultation_visibility` (also the `get_best_roll_per_visit` kwarg), `_visibility_for_priority(priority)` -> `_visibility_for(seq)`, header `Priority_0_Earthlimb_Min_Deg` -> `Occultation_Earthlimb_Min_Deg`.
   - Main target (`_mark_main_targets`, on the long-term calendar before the window cut): the visit's priority 1/2 target, else the target with the most minutes, never a Gaia (`G` + digits) target (warning when one had the most). Two different priority 1/2 targets, or only Gaia targets, means no main target (error / warning), and every target in that visit flies the occultation limb.

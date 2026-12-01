@@ -1,0 +1,400 @@
+"""Tests for adding observations to a finished calendar.
+
+``ScheduleProcessor.from_calendar`` rebuilds a processor from a short-term
+calendar's header, and ``add_observations`` places requested observations
+(targets of opportunity) in its idle time: per window, at one roll, split at
+intolerable gaps and into parts no longer than the maximum, each joining an
+existing visit. ``replace_priority0`` lets them take priority-0 time.
+"""
+
+# Standard library
+import xml.etree.ElementTree as ET
+
+# Third-party
+import numpy as np
+import pytest
+from astropy import units as u
+from astropy.coordinates import SkyCoord
+from astropy.time import Time
+
+# First-party/Local
+from shortschedule.additions import ObservationRequest, set_pointing
+from shortschedule.models import ObservationSequence, ScienceCalendar, Visit
+from shortschedule.parser import parse_science_calendar
+from shortschedule.scheduler import ScheduleProcessor
+from shortschedule.targets import (
+    find_body,
+    split_planet_name,
+    transit_windows,
+)
+from shortschedule.writer import XMLWriter
+from tests.doubles import answers_visibility
+from tests.test_occultation_keepout import TLE1, TLE2
+
+T0 = Time("2026-01-01T00:00:00", scale="utc")
+WINDOW_MIN = 300
+
+
+class _ScriptedVis:
+    """Visible where ``visible(minute, roll)`` says, minute from T0."""
+
+    def __init__(self, visible):
+        self.visible = visible
+        self.searched = []
+
+    @answers_visibility
+    def get_visibility(self, coord, times, roll):
+        minutes = np.rint((times - T0).to_value(u.min)).astype(int)
+        roll = None if roll is None else float(roll.to_value(u.deg))
+        return self.visible(minutes, roll)
+
+
+def _seq(sid, target, priority, start_min, stop_min, roll=10.0, main=False):
+    return ObservationSequence(
+        id=sid,
+        target=target,
+        priority=priority,
+        start_time=T0 + start_min * u.min,
+        stop_time=T0 + stop_min * u.min,
+        ra=50.0,
+        dec=-20.0,
+        payload_params={},
+        roll=roll,
+        is_main=main,
+    )
+
+
+def _processor(visible=lambda m, roll: np.ones(len(m), dtype=bool)):
+    proc = ScheduleProcessor(TLE1, TLE2, refine_edges_to_second=False)
+    proc.printed = []
+    proc._print = lambda message, *a, **kw: proc.printed.append(message)
+    proc.window_start = T0
+    proc.window_end = T0 + WINDOW_MIN * u.min
+    proc.visibility = _ScriptedVis(visible)
+    # The validators need a real visibility model; they are covered
+    # elsewhere.
+    proc._validate_and_stamp = lambda calendar, settings, **kw: calendar
+    return proc
+
+
+def _payload():
+    vis = ET.Element("AcquireVisCamScienceData")
+    ET.SubElement(vis, "TargetID").text = "TOO"
+    return {"AcquireVisCamScienceData": vis}
+
+
+def _request(windows, **kwargs):
+    coords = SkyCoord([120.0, 120.01], [5.0, 5.01], unit="deg")
+    settings = {
+        "target": "TOO",
+        "priority": 1,
+        "payload_params": _payload(),
+        "windows": [(T0 + a * u.min, T0 + b * u.min) for a, b in windows],
+        "coordinates": lambda time: coords,
+    }
+    settings.update(kwargs)
+    return ObservationRequest(**settings)
+
+
+def _calendar():
+    """0001: A 0-60 (main), B 60-80. 0002: C 200-240 (priority 0)."""
+    return ScienceCalendar(
+        metadata={},
+        visits=[
+            Visit(
+                "0001",
+                [
+                    _seq("001", "A", 1, 0, 60, main=True),
+                    _seq("002", "B", 0, 60, 80),
+                ],
+            ),
+            Visit("0002", [_seq("001", "C", 0, 200, 240, main=True)]),
+        ],
+    )
+
+
+def _added(calendar):
+    return [
+        (
+            visit.id,
+            int(np.rint((s.start_time - T0).to_value(u.min))),
+            int(np.rint((s.stop_time - T0).to_value(u.min))),
+        )
+        for visit in calendar.visits
+        for s in visit.sequences
+        if s.target == "TOO"
+    ]
+
+
+def test_idle_time_only_and_the_closer_visit(tmp_path):
+    """The 120 min gap 80-200 is cut into two equal 60 min parts, each
+    joining the closer visit; the time after 240 joins 0002. Nothing
+    scheduled moves."""
+    proc = _processor()
+    calendar = _calendar()
+    result = proc.add_observations(
+        calendar,
+        [_request([(0, 300)], max_duration_min=60)],
+        log_path=tmp_path / "run",
+    )
+    assert _added(result) == [
+        ("0001", 80, 140),
+        ("0002", 140, 200),
+        ("0002", 240, 300),
+    ]
+    # The input calendar is untouched; the originals keep their times.
+    assert sum(len(v.sequences) for v in calendar.visits) == 3
+    kept = [
+        (s.target, s.start_time, s.stop_time)
+        for v in result.visits
+        for s in v.sequences
+        if s.target != "TOO"
+    ]
+    assert kept == [
+        (s.target, s.start_time, s.stop_time)
+        for v in calendar.visits
+        for s in v.sequences
+    ]
+    assert [len(e["visits"]) for e in proc.added_observations] == [2]
+
+
+def test_short_and_dark_minutes_are_not_used(tmp_path):
+    """Dark 100-150 (no gap tolerance): 80-100 and 150-200 remain; with an
+    18 min minimum, only the parts long enough are kept."""
+    proc = _processor(lambda m, roll: (m < 100) | (m >= 150))
+    result = proc.add_observations(
+        _calendar(),
+        [_request([(80, 200)], min_duration_min=25)],
+        log_path=tmp_path / "run",
+    )
+    assert _added(result) == [("0002", 150, 200)]
+
+
+def test_max_keeps_the_longest_and_min_is_an_error(tmp_path):
+    proc = _processor(lambda m, roll: (m < 100) | (m >= 150))
+    result = proc.add_observations(
+        _calendar(),
+        [_request([(80, 300)], max_observations_per_window=1)],
+        log_path=tmp_path / "run",
+    )
+    assert _added(result) == [("0002", 240, 300)]
+
+    with pytest.raises(ValueError, match="min_observations_per_window=4"):
+        _processor(lambda m, roll: (m < 100) | (m >= 150)).add_observations(
+            _calendar(),
+            [_request([(80, 300)], min_observations_per_window=4)],
+            log_path=tmp_path / "run",
+        )
+
+
+def test_replace_priority0(tmp_path):
+    """With replace_priority0 the window 50-230 may use B (60-80) and C
+    (200-240), not A (priority 1). B is eaten whole (dropped); C keeps
+    its last 10 min (8 or more), so it is truncated. Both are reported."""
+    proc = _processor()
+    result = proc.add_observations(
+        _calendar(),
+        [_request([(50, 230)])],
+        replace_priority0=True,
+        log_path=tmp_path / "run",
+    )
+    assert _added(result) == [("0001", 60, 230)]
+    others = {
+        s.target: (
+            int(np.rint((s.start_time - T0).to_value(u.min))),
+            int(np.rint((s.stop_time - T0).to_value(u.min))),
+        )
+        for v in result.visits
+        for s in v.sequences
+        if s.target != "TOO"
+    }
+    assert others == {"A": (0, 60), "C": (230, 240)}
+    replaced = [m for m in proc.printed if "REPLACE PRIORITY 0" in m]
+    assert len(replaced) == 2
+    assert "B (visit 0001" in replaced[0] and "dropped" in replaced[0]
+    assert "C (visit 0002" in replaced[1] and "truncated" in replaced[1]
+
+
+def test_replace_priority0_drops_remainders_under_8_min(tmp_path):
+    proc = _processor()
+    result = proc.add_observations(
+        _calendar(),
+        [_request([(80, 235)])],
+        replace_priority0=True,
+        log_path=tmp_path / "run",
+    )
+    assert "C" not in {s.target for v in result.visits for s in v.sequences}
+    assert any("C (visit 0002" in m and "dropped" in m for m in proc.printed)
+
+
+def test_roll_of_a_visit_that_already_flies_the_target(tmp_path):
+    """0001 already flies TOO at roll 77: minutes that would join 0001
+    (closer to it) fly 77, the rest the searched roll (0), so the gap is
+    split where the roll changes, at its middle."""
+    calendar = _calendar()
+    calendar.visits[0].sequences.append(_seq("003", "TOO", 1, 80, 90, 77.0))
+    proc = _processor()
+    result = proc.add_observations(
+        calendar, [_request([(90, 200)])], log_path=tmp_path / "run"
+    )
+    rolls = [
+        (int(np.rint((s.start_time - T0).to_value(u.min))), s.roll)
+        for v in result.visits
+        for s in v.sequences
+        if s.target == "TOO"
+    ]
+    assert rolls == [(80, 77.0), (90, 77.0), (145, 0.0)]
+
+
+def test_visit_main_only_where_there_was_none(tmp_path):
+    calendar = _calendar()
+    calendar.visits[1].sequences[0].is_main = False
+    proc = _processor()
+    result = proc.add_observations(
+        calendar, [_request([(80, 300)])], log_path=tmp_path / "run"
+    )
+    mains = {
+        (v.id, s.is_main)
+        for v in result.visits
+        for s in v.sequences
+        if s.target == "TOO"
+    }
+    assert mains == {("0001", False), ("0002", True)}
+
+
+def test_rois_and_overrides(tmp_path):
+    proc = _processor()
+    proc.occultation_overrides = ["X"]
+    calendar = _calendar()
+    calendar.metadata = {"scheduler_settings": {"Sun_Min_Deg": "91"}}
+    settings = {}
+    proc._validate_and_stamp = lambda cal, s, **kw: settings.update(s) or cal
+    result = proc.add_observations(
+        calendar, [_request([(80, 120)])], log_path=tmp_path / "run"
+    )
+    seq = next(
+        s for v in result.visits for s in v.sequences if s.target == "TOO"
+    )
+    assert (seq.ra, seq.dec) == (120.0, 5.0)
+    vis = seq.payload_params["AcquireVisCamScienceData"]
+    assert vis.find("numPredefinedStarRois").text == "2"
+    assert [e.text for e in vis.find("PredefinedStarRoiRa")] == [
+        "120.000000",
+        "120.010000",
+    ]
+    assert settings == {"Sun_Min_Deg": "91", "Occultation_Overrides": "X,TOO"}
+    assert proc._overrides_occultation("TOO")
+
+
+def test_split_slot_shares_out_equally():
+    proc = _processor()
+    visible = np.ones(200, dtype=bool)
+    assert proc._split_slot(0, 100, visible, [], 8, 90) == [(0, 50), (50, 100)]
+    assert proc._split_slot(0, 95, visible, [], 8, None) == [(0, 95)]
+    assert proc._split_slot(0, 7, visible, [], 8, None) == []
+    # The start waits for a minute clearing the buffer (4 min clean).
+    ok = np.ones(200, dtype=bool)
+    ok[2] = False
+    assert proc._split_slot(0, 40, visible, [("x", 4, ok)], 8, None) == [
+        (3, 40)
+    ]
+
+
+def test_header_round_trip_and_from_calendar(tmp_path):
+    proc = ScheduleProcessor(
+        TLE1,
+        TLE2,
+        sun_min=91,
+        earthlimb_day_min=44,
+        earthlimb_night_min=13,
+        occultation_earthlimb_min=69,
+        occultation_overrides=["Titan", "TOI-5349"],
+        earthlimb_gap_tolerance=6,
+        earthlimb_gap_tolerance_start_buffer=7.5,
+        st_gap_tolerance=16,
+        roll_step=2.0,
+        min_power_frac=0.68,
+        max_movement_minutes=45,
+        drop_priority0=True,
+    )
+    settings = proc._settings_for_header()
+    calendar = ScienceCalendar(
+        metadata={
+            "valid_from": "2026-01-01T00:00:00.000",
+            "expires": "2026-01-08T00:00:00.000",
+            "tle_line1": TLE1,
+            "tle_line2": TLE2,
+            "calendar_status": "VALID",
+            "scheduler_settings": settings,
+        },
+        visits=[Visit("0001", [_seq("001", "A", 1, 0, 60)])],
+    )
+    path = tmp_path / "cal.xml"
+    XMLWriter().write_calendar(calendar, str(path))
+
+    parsed = parse_science_calendar(str(path))
+    assert parsed.metadata["tle_line1"] == TLE1
+    assert parsed.metadata["scheduler_settings"] == settings
+
+    rebuilt = ScheduleProcessor.from_calendar(parsed)
+    assert rebuilt._settings_for_header() == settings
+    assert rebuilt.occultation_overrides == ["Titan", "TOI-5349"]
+    assert rebuilt.earthlimb_gap_tolerance_start_buffer == 7.5
+    assert rebuilt.st_gap_tolerance == 16
+    assert rebuilt.window_start == Time("2026-01-01T00:00:00")
+    assert rebuilt.window_end == Time("2026-01-08T00:00:00")
+    # Overrides win over the header.
+    assert (
+        ScheduleProcessor.from_calendar(parsed, roll_step=5.0).roll_step == 5
+    )
+
+
+def test_from_calendar_needs_a_short_term_calendar():
+    with pytest.raises(ValueError, match="TLE"):
+        ScheduleProcessor.from_calendar(ScienceCalendar({}, []))
+
+
+def test_set_pointing_creates_missing_tags():
+    seq = _seq("001", "A", 1, 0, 10)
+    seq.payload_params = _payload()
+    set_pointing(seq, SkyCoord([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], unit="deg"))
+    vis = seq.payload_params["AcquireVisCamScienceData"]
+    assert vis.find("TargetRA").text == "1.000000"
+    assert [e.tag for e in vis.find("PredefinedStarRoiDec")] == [
+        "Dec1",
+        "Dec2",
+        "Dec3",
+    ]
+
+
+def test_target_names():
+    assert split_planet_name("HD_209458b") == ("HD 209458", "b")
+    assert split_planet_name("WASP-160 B b") == ("WASP-160 B", "b")
+    assert split_planet_name("WASP-160 B") == ("WASP-160 B", None)
+    assert split_planet_name("Titan") == ("Titan", None)
+    assert find_body("titan") == (606, "Titan")
+    assert find_body(699) == (699, "Saturn")
+    assert find_body("HD 209458") is None
+
+
+def test_transit_windows_are_centered_and_cover_the_transit():
+    """A 3 h transit every 2 days; nominal windows of 6 h, and of 2 h,
+    which widen to the transit plus twice its timing uncertainty."""
+    star = SkyCoord(330.0, 18.0, unit="deg")
+    ephemeris = {
+        "period_days": 2.0,
+        "period_uncertainty_days": 0.0,
+        "transit_duration_hrs": 3.0,
+        "transit_epoch_bjd": Time("2026-01-01T12:00:00").tdb.jd,
+        "transit_epoch_uncertainty_days": 10 / 1440,
+    }
+    start, stop = Time("2026-01-02T00:00:00"), Time("2026-01-08T00:00:00")
+    windows = transit_windows(ephemeris, star, start, stop, 6.0)
+    assert [w["epoch"] for w in windows] == [1, 2, 3]
+    for w in windows:
+        assert abs(((w["stop"] - w["start"]) - 6 * u.hour).to_value(u.s)) < 1
+        middle = w["start"] + (w["stop"] - w["start"]) / 2
+        assert abs((middle - w["mid"]).to_value(u.s)) < 1
+    narrow = transit_windows(ephemeris, star, start, stop, 2.0)[0]
+    length = (narrow["stop"] - narrow["start"]).to_value(u.min)
+    assert length == pytest.approx(180 + 2 * 10, abs=0.1)
