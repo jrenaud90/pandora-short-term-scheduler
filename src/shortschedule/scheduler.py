@@ -944,6 +944,10 @@ class ScheduleProcessor:
             for seq in visit.sequences:
                 seq.is_main = seq.target in main_targets.get(visit.id, ())
 
+        # Every pass finds observations by (visit ID, observation ID), so a
+        # repeated ID would have one observation overwrite another.
+        self._make_ids_unique(windowed_calendar)
+
         # Normalize target names up front, so every pass and log line sees
         # the name the delivered calendar will carry.
         if getattr(self, "fix_bad_data", False):
@@ -1890,6 +1894,7 @@ class ScheduleProcessor:
             == "INVALID"
         )
         result = deepcopy(calendar)
+        self._make_ids_unique(result)
 
         # Requested targets keep the standard keepouts though never main.
         # Built afresh each call from the processor's own overrides, the
@@ -2528,6 +2533,75 @@ class ScheduleProcessor:
     _MERGE_ADJACENCY_TOL_SEC = 1.0  # max stop-to-start gap (seconds)
     _MERGE_POINTING_TOL_DEG = 1e-6  # max RA/Dec difference (degrees)
     _MERGE_ROLL_TOL_DEG = 1e-6  # max roll difference (degrees)
+
+    def _make_ids_unique(self, calendar: ScienceCalendar) -> int:
+        """Rename repeated visit and observation IDs, in place.
+
+        The passes find an observation by its visit ID and its own ID
+        (``replace_sequence``, the long-term timing, the drop
+        bookkeeping), so two observations sharing both would overwrite
+        each other: the first is lost and the second appears twice. A
+        long-term calendar can repeat an ID within a visit. Every repeat
+        after the first gets a letter suffix (``019`` -> ``019b``), with a
+        warning; :meth:`_renumber_ids` gives the final IDs at the end.
+
+        Parameters
+        ----------
+        calendar : ScienceCalendar
+
+        Returns
+        -------
+        int
+            Number of IDs renamed.
+        """
+
+        def _unique(base: str, taken: set[str]) -> str:
+            for letter in "bcdefghijklmnopqrstuvwxyz":
+                if f"{base}{letter}" not in taken:
+                    return f"{base}{letter}"
+            number = 2
+            while f"{base}_{number}" in taken:
+                number += 1
+            return f"{base}_{number}"
+
+        renamed = 0
+        visit_ids = {visit.id for visit in calendar.visits}
+        seen_visits: set[str] = set()
+        for visit in calendar.visits:
+            if visit.id in seen_visits:
+                new_id = _unique(visit.id, visit_ids)
+                self._print(
+                    f"WARNING: visit ID {visit.id} is repeated in the "
+                    f"long-term calendar; this visit (first observation "
+                    f"{visit.sequences[0].target if visit.sequences else '-'}"
+                    f") is renamed {new_id} for the run."
+                )
+                visit.id = new_id
+                visit_ids.add(new_id)
+                renamed += 1
+            seen_visits.add(visit.id)
+
+            seq_ids = {seq.id for seq in visit.sequences}
+            first: dict[str, ObservationSequence] = {}
+            for seq in visit.sequences:
+                if seq.id not in first:
+                    first[seq.id] = seq
+                    continue
+                other = first[seq.id]
+                new_id = _unique(seq.id, seq_ids)
+                self._print(
+                    f"WARNING: visit {visit.id} repeats observation ID "
+                    f"{seq.id}: {other.target} ({other.start_time.isot[:19]}"
+                    f" to {other.stop_time.isot[:19]}) and {seq.target} "
+                    f"({seq.start_time.isot[:19]} to "
+                    f"{seq.stop_time.isot[:19]}); the second is renamed "
+                    f"{new_id} for the run."
+                )
+                seq.id = new_id
+                seq_ids.add(new_id)
+                first[new_id] = seq
+                renamed += 1
+        return renamed
 
     def _renumber_ids(
         self, calendar: ScienceCalendar, verbose: bool = False
