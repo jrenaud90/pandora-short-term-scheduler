@@ -171,7 +171,7 @@ def test_short_and_dark_minutes_are_not_used(tmp_path):
     assert _added(result) == [("0002", 150, 200)]
 
 
-def test_max_keeps_the_longest_and_min_is_an_error(tmp_path):
+def test_max_keeps_the_longest_and_min_skips_the_window(tmp_path):
     proc = _processor(lambda m, roll: (m < 100) | (m >= 150))
     result = proc.add_observations(
         _calendar(),
@@ -180,12 +180,26 @@ def test_max_keeps_the_longest_and_min_is_an_error(tmp_path):
     )
     assert _added(result) == [("0002", 240, 300)]
 
-    with pytest.raises(ValueError, match="min_observations_per_window=4"):
-        _processor(lambda m, roll: (m < 100) | (m >= 150)).add_observations(
-            _calendar(),
-            [_request([(80, 300)], min_observations_per_window=4)],
-            log_path=tmp_path / "run",
-        )
+    # Under the minimum: a warning, nothing in that window, the next window
+    # still served.
+    proc = _processor(lambda m, roll: (m < 100) | (m >= 150))
+    result = proc.add_observations(
+        _calendar(),
+        [
+            _request([(80, 200)], min_observations_per_window=4),
+            _request([(240, 300)], target="NEXT"),
+        ],
+        log_path=tmp_path / "run",
+    )
+    assert _added(result) == []
+    assert [
+        (e["target"], e["observations"]) for e in proc.added_observations
+    ] == [("TOO", 0), ("NEXT", 1)]
+    assert any(
+        m.startswith("WARNING")
+        and "min_observations_per_window=4; none added" in m
+        for m in proc.printed
+    )
 
 
 def test_replace_priority0(tmp_path):
@@ -289,7 +303,7 @@ def test_rois_and_overrides(tmp_path):
 
 def test_no_roll_places_nothing(tmp_path):
     """Without a roll the star-tracker keepouts cannot be checked, so the
-    minutes are not used: a warning, and the minimum is then an error."""
+    minutes are not used, with a warning."""
     proc = _processor()
     proc._request_roll = lambda *args, **kwargs: None
     result = proc.add_observations(
@@ -299,10 +313,6 @@ def test_no_roll_places_nothing(tmp_path):
     )
     assert _added(result) == []
     assert any("no roll sees the target" in m for m in proc.printed)
-    with pytest.raises(ValueError, match="min_observations_per_window=1"):
-        proc.add_observations(
-            _calendar(), [_request([(80, 200)])], log_path=tmp_path / "run"
-        )
 
 
 def test_stop_edge_must_be_visible(tmp_path):
@@ -361,14 +371,14 @@ def test_overrides_do_not_carry_over_and_are_restored_on_error(tmp_path):
     assert proc.occultation_overrides == ["X", "OTHER"]
     assert not proc._overrides_occultation("TOO")
 
-    with pytest.raises(ValueError):
+    def fail(*args, **kwargs):
+        raise RuntimeError("roll search failed")
+
+    proc._request_roll = fail
+    with pytest.raises(RuntimeError):
         proc.add_observations(
             _calendar(),
-            [
-                _request(
-                    [(80, 200)], target="THIRD", min_observations_per_window=9
-                )
-            ],
+            [_request([(80, 200)], target="THIRD")],
             log_path=tmp_path / "run",
         )
     assert proc.occultation_overrides == ["X", "OTHER"]

@@ -1821,7 +1821,8 @@ class ScheduleProcessor:
           ``min_duration_min`` (or ``min_sequence_duration``) are dropped.
         - The selection: at most ``max_observations_per_window``, the longest
           first (then the one taking the fewest priority-0 minutes, then the
-          earliest). Fewer than ``min_observations_per_window`` is an error.
+          earliest). With fewer than ``min_observations_per_window`` the
+          window gets none, with a warning.
         - Each observation joins an existing visit, so the calendar stays in
           time order: the visit of a priority-0 observation it replaces,
           otherwise the visit it falls in, otherwise the visit before or
@@ -1870,13 +1871,8 @@ class ScheduleProcessor:
         ScienceCalendar
             A new calendar. ``self.added_observations`` lists, per window
             served, a dict with ``target``, ``window``, ``observations``,
-            ``minutes`` and ``visits``.
-
-        Raises
-        ------
-        ValueError
-            If a window ends with fewer observations than its request's
-            ``min_observations_per_window``.
+            ``minutes`` and ``visits`` (a skipped window has 0
+            observations).
         """
         if log_path is not None or getattr(self, "logger", None) is None:
             self._setup_run_logging(calendar, verbose, log_path)
@@ -2201,12 +2197,13 @@ class ScheduleProcessor:
             placed.sort(key=lambda item: item[0])
         minimum = request.min_observations_per_window
         if minimum is not None and len(placed) < minimum:
-            message = (
-                f"ADD: {label}: {len(placed)} observation(s) fit, under "
-                f"min_observations_per_window={minimum}."
+            # Not an error: the window is skipped and the run carries on.
+            self._print(
+                f"WARNING: ADD: {label}: {len(placed)} observation(s) fit, "
+                f"under min_observations_per_window={minimum}; none added "
+                "in this window."
             )
-            self._print(f"ERROR: {message}")
-            raise ValueError(message)
+            placed = []
 
         first_added = len(state["added"])
         for start, stop, host, slot_roll, taken in placed:

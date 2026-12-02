@@ -50,7 +50,8 @@ class ObservationRequest:
         midpoint for the visibility search, so a moving target can be
         followed; a fixed one returns the same value every time.
     min_observations_per_window : int or None
-        A window with fewer observations is an error. None for no minimum.
+        A window where fewer fit gets none, with a warning. None for no
+        minimum.
     max_observations_per_window : int or None
         Most observations kept in one window, the longest first. None for
         no limit.

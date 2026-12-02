@@ -9,6 +9,7 @@
   - Minutes no roll sees are never used (warning); an observation could be placed with no roll, its star-tracker keepouts unchecked.
   - An added observation's stop edge must be visible too: its last minute is visible at both ends. It could end up to a minute inside a keepout when `refine_edges_to_second` is off.
   - Continuing an earlier run's log resets the error count, so that run's errors no longer mark the new calendar INVALID. A log started with `start_run_log` for the call keeps the errors logged into it.
+  - A window where fewer than `min_observations_per_window` fit is skipped with a warning (nothing added there) instead of raising `ValueError`; the other windows and requests still run.
   - `occultation_overrides` is rebuilt each call from the processor's own, the calendar's `Occultation_Overrides` and the requests; an earlier call's targets no longer carry over, and a call that raises restores the previous overrides.
 
 ## v1.7.0 (2026-11-19)
