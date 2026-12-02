@@ -698,6 +698,10 @@ class ScheduleProcessor:
         "ST_Sun_Min_Deg": ("st_sun_min", float),
         "ST_Moon_Min_Deg": ("st_moon_min", float),
         "ST_Earthlimb_Min_Deg": ("st_earthlimb_min", float),
+        "ST1_Earthlimb_Min_Deg": ("st1_earthlimb_min", float),
+        "ST2_Earthlimb_Min_Deg": ("st2_earthlimb_min", float),
+        "Mars_Min_Deg": ("mars_min", float),
+        "Jupiter_Min_Deg": ("jupiter_min", float),
         "Use_Dynamic_Earthlimb": ("use_dynamic_earthlimb", "bool"),
         "Occultation_Earthlimb_Min_Deg": ("occultation_earthlimb_min", float),
         "Occultation_Overrides": ("occultation_overrides", "list"),
@@ -768,7 +772,10 @@ class ScheduleProcessor:
         overhead and VITL settings and ``target_list_dir`` take their
         defaults unless given in ``overrides``. ``Transit_Constraint`` True
         in the header without a ``target_list_dir`` here leaves the transit
-        constraint off, with a warning.
+        constraint off, with a warning. Headers written before v1.7.1 lack
+        the Mars, Jupiter and per-tracker Earth-limb keepouts; those take
+        the ``pandoravisibility`` defaults unless given in ``overrides``,
+        with a warning.
 
         Parameters
         ----------
@@ -819,6 +826,23 @@ class ScheduleProcessor:
                 roi_y
             )
         kwargs.update(overrides)
+        # Mars_Min_Deg is always written since v1.7.1; without it the header
+        # is older and never recorded these keepouts.
+        unrecorded = {
+            "mars_min",
+            "jupiter_min",
+            "st1_earthlimb_min",
+            "st2_earthlimb_min",
+        }
+        if "Mars_Min_Deg" not in settings and not unrecorded & set(overrides):
+            warnings.warn(
+                "The calendar header predates v1.7.1 and does not record "
+                "mars_min, jupiter_min, st1_earthlimb_min or "
+                "st2_earthlimb_min; the pandoravisibility defaults are used. "
+                "Pass them to from_calendar if the run that built it set "
+                "them.",
+                stacklevel=2,
+            )
 
         processor = cls(metadata["tle_line1"], metadata["tle_line2"], **kwargs)
         if (
@@ -1754,6 +1778,9 @@ class ScheduleProcessor:
             ``self.logger``.
         """
         self._setup_run_logging(calendar, verbose, log_path)
+        # The next add_observations continues this log and its error count,
+        # so errors the caller logs while preparing it count for that run.
+        self._run_log_pending = True
         return self.logger
 
     def add_observations(
@@ -1773,7 +1800,11 @@ class ScheduleProcessor:
         observations under ``replace_priority0``.
 
         Every requested target flies the standard keepouts: its name joins
-        ``occultation_overrides``. Requests are served in order, so an
+        ``occultation_overrides``, along with the processor's own and the
+        calendar's ``Occultation_Overrides`` (not an earlier call's
+        requests). They stay set after the call, so diagnostics and plots
+        of the result judge it as flown, and are restored if the call
+        raises. Requests are served in order, so an
         earlier one takes contested time. For each request, each of its
         windows in turn:
 
@@ -1849,6 +1880,13 @@ class ScheduleProcessor:
         """
         if log_path is not None or getattr(self, "logger", None) is None:
             self._setup_run_logging(calendar, verbose, log_path)
+        elif (
+            not getattr(self, "_run_log_pending", False)
+            and getattr(self, "_error_counter", None) is not None
+        ):
+            # Continuing an earlier run's logger: its errors are not ours.
+            self._error_counter.count = 0
+        self._run_log_pending = False
         self._initialize_gap_report()
         self._analyze_original_calendar(calendar)
         was_invalid = (
@@ -1858,17 +1896,73 @@ class ScheduleProcessor:
         result = deepcopy(calendar)
 
         # Requested targets keep the standard keepouts though never main.
-        overrides = list(self.occultation_overrides or [])
-        for request in requests:
-            if self._clean_name(request.target) not in {
-                self._clean_name(name) for name in overrides
-            }:
-                overrides.append(request.target)
-        self.occultation_overrides = overrides
-        self._occultation_override_names = frozenset(
-            self._clean_name(name) for name in overrides
-        )
+        # Built afresh each call from the processor's own overrides, the
+        # calendar's and the requests, so an earlier call's targets do not
+        # carry over. They stay set afterwards, so diagnostics and plots of
+        # the result judge it as flown; a call that raises restores them.
+        settings = (calendar.metadata or {}).get("scheduler_settings") or {}
+        added_before = getattr(self, "_request_override_names", frozenset())
+        own = [
+            name
+            for name in self.occultation_overrides or []
+            if self._clean_name(name) not in added_before
+        ]
+        overrides: list[str] = []
+        cleaned: set[str] = set()
 
+        def _collect(names: Any) -> None:
+            for name in (str(name).strip() for name in names):
+                if name and self._clean_name(name) not in cleaned:
+                    cleaned.add(self._clean_name(name))
+                    overrides.append(name)
+
+        _collect(own)
+        configured = frozenset(cleaned)
+        _collect(str(settings.get("Occultation_Overrides", "")).split(","))
+        _collect(request.target for request in requests)
+        previous = (
+            self.occultation_overrides,
+            getattr(self, "_occultation_override_names", frozenset()),
+            added_before,
+        )
+        self.occultation_overrides = overrides
+        self._occultation_override_names = frozenset(cleaned)
+        # What this call added (the calendar's and the requests'), so the
+        # next call, perhaps on another calendar, can take it out again.
+        self._request_override_names = frozenset(cleaned) - configured
+        try:
+            return self._place_requests(
+                calendar,
+                result,
+                requests,
+                replace_priority0,
+                overrides,
+                was_invalid,
+                verbose,
+            )
+        except BaseException:
+            (
+                self.occultation_overrides,
+                self._occultation_override_names,
+                self._request_override_names,
+            ) = previous
+            raise
+
+    def _place_requests(
+        self,
+        calendar: ScienceCalendar,
+        result: ScienceCalendar,
+        requests: list[ObservationRequest],
+        replace_priority0: bool,
+        overrides: list[str],
+        was_invalid: bool,
+        verbose: bool,
+    ) -> ScienceCalendar:
+        """The work of :meth:`add_observations` once it is set up.
+
+        ``result`` is the copy of ``calendar`` to add to; ``overrides`` the
+        ``Occultation_Overrides`` the new header records.
+        """
         state: dict[str, Any] = {
             "had_main": {
                 id(visit)
@@ -2052,6 +2146,15 @@ class ScheduleProcessor:
                 roll = self._request_roll(coord, minutes[searched], label)
                 if roll is not None:
                     rolls[searched] = roll
+                else:
+                    self._print(
+                        f"WARNING: ADD: {label}: no roll sees the target over "
+                        f"its {int(searched.sum())} usable minute(s) outside "
+                        "visits that already fly it; none placed there."
+                    )
+            # A minute without a roll is never placed: the star-tracker
+            # keepouts depend on the roll and could not be checked.
+            candidate = candidate & ~np.isnan(rolls)
             min_length = int(
                 np.ceil(
                     max(
@@ -2071,7 +2174,7 @@ class ScheduleProcessor:
                 for a, b, roll in self._request_slots(
                     request,
                     coord,
-                    minutes,
+                    times[first : last + 1],
                     candidate,
                     rolls,
                     min_length,
@@ -2196,35 +2299,40 @@ class ScheduleProcessor:
         self,
         request: ObservationRequest,
         coord: SkyCoord,
-        times: Any,
+        edges: Any,
         usable: np.ndarray,
         rolls: np.ndarray,
         min_length: int,
         max_length: int | None,
-    ) -> list[tuple[int, int, float | None]]:
+    ) -> list[tuple[int, int, float]]:
         """Observations that fit the usable runs of one window.
 
-        ``times`` are the window's minute starts; ``usable`` and ``rolls``
-        (NaN for no roll) are per minute. Each run of usable minutes at one
-        roll is judged at that roll: split at its intolerable gaps, its dark
-        ends removed, and cut into parts that open cleanly (start buffers)
-        and are ``min_length`` to ``max_length`` minutes long.
+        ``edges`` are the window's minute edges, one more than its minutes;
+        ``usable`` and ``rolls`` (NaN for no roll) are per minute. Each run
+        of usable minutes at one roll is judged at that roll: split at its
+        intolerable gaps, its dark ends removed, and cut into parts that
+        open cleanly (start buffers), close on a visible edge and are
+        ``min_length`` to ``max_length`` minutes long. A run with no roll
+        is skipped.
 
         Returns
         -------
-        list of (int, int, float or None)
-            ``[start, stop)`` minute indices into ``times`` and the roll, in
+        list of (int, int, float)
+            ``[start, stop)`` minute indices into ``edges`` and the roll, in
             time order.
         """
+        times = edges[:-1]
         key = np.where(np.isnan(rolls), -1e9, rolls)
         change = np.r_[True, (np.diff(key) != 0) | ~usable[1:] | ~usable[:-1]]
         checks: dict[float, tuple] = {}
-        slots: list[tuple[int, int, float | None]] = []
+        slots: list[tuple[int, int, float]] = []
         for a in np.flatnonzero(change & usable):
             b = a + 1
             while b < len(usable) and not change[b]:
                 b += 1
-            roll = None if np.isnan(rolls[a]) else float(rolls[a])
+            if np.isnan(rolls[a]):
+                continue
+            roll = float(rolls[a])
             if key[a] not in checks:
                 probe = ObservationSequence(
                     id="probe",
@@ -2238,12 +2346,11 @@ class ScheduleProcessor:
                     roll=roll,
                 )
                 model = self._visibility_for(probe)
+                # At every edge, so a part's stop can be checked too.
                 visible = np.asarray(
-                    model.get_visibility(
-                        coord,
-                        times,
-                        roll=None if roll is None else roll * u.deg,
-                    )["visible"],
+                    model.get_visibility(coord, edges, roll=roll * u.deg)[
+                        "visible"
+                    ],
                     dtype=bool,
                 )
                 checks[key[a]] = (
@@ -2306,8 +2413,10 @@ class ScheduleProcessor:
 
         Each part starts at the first visible minute that clears the start
         buffers, is at most ``max_length`` long (the stretch left is shared
-        out equally) and ends on a visible minute; one under ``min_length``
-        is dropped.
+        out equally) and ends on a minute visible at both its start and its
+        stop, so the part's stop edge is visible too; one under
+        ``min_length`` is dropped. ``visible`` is per minute edge, one
+        longer than the minutes.
         """
         parts = []
         while start < stop:
@@ -2339,7 +2448,7 @@ class ScheduleProcessor:
                 pieces = int(np.ceil(remaining / max_length))
                 end = start + int(np.ceil(remaining / pieces))
             tail = end
-            while tail > start and not visible[tail - 1]:
+            while tail > start and not (visible[tail - 1] and visible[tail]):
                 tail -= 1
             if tail - start >= min_length:
                 parts.append((start, tail))
@@ -6620,6 +6729,11 @@ class ScheduleProcessor:
             "ST_Sun_Min_Deg": angle(nominal, "st_sun_min"),
             "ST_Moon_Min_Deg": angle(nominal, "st_moon_min"),
             "ST_Earthlimb_Min_Deg": angle(nominal, "st_earthlimb_min"),
+            # Per-tracker limits: absent when unset (both use ST_Earthlimb).
+            "ST1_Earthlimb_Min_Deg": angle(nominal, "st1_earthlimb_min"),
+            "ST2_Earthlimb_Min_Deg": angle(nominal, "st2_earthlimb_min"),
+            "Mars_Min_Deg": angle(nominal, "mars_min"),
+            "Jupiter_Min_Deg": angle(nominal, "jupiter_min"),
             "Use_Dynamic_Earthlimb": str(
                 bool(getattr(nominal, "use_dynamic_earthlimb", False))
             ),
@@ -6787,6 +6901,7 @@ class ScheduleProcessor:
         # on if/what went wrong during the run. Reset once per run.
         self._error_counter = _ErrorCountingHandler()
         logger.addHandler(self._error_counter)
+        self._run_log_pending = False
 
         # Resolve the log file base path.
         base = (

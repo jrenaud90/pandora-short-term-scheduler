@@ -8,6 +8,7 @@ existing visit. ``replace_priority0`` lets them take priority-0 time.
 """
 
 # Standard library
+import warnings
 import xml.etree.ElementTree as ET
 
 # Third-party
@@ -286,6 +287,94 @@ def test_rois_and_overrides(tmp_path):
     assert proc._overrides_occultation("TOO")
 
 
+def test_no_roll_places_nothing(tmp_path):
+    """Without a roll the star-tracker keepouts cannot be checked, so the
+    minutes are not used: a warning, and the minimum is then an error."""
+    proc = _processor()
+    proc._request_roll = lambda *args, **kwargs: None
+    result = proc.add_observations(
+        _calendar(),
+        [_request([(80, 200)], min_observations_per_window=None)],
+        log_path=tmp_path / "run",
+    )
+    assert _added(result) == []
+    assert any("no roll sees the target" in m for m in proc.printed)
+    with pytest.raises(ValueError, match="min_observations_per_window=1"):
+        proc.add_observations(
+            _calendar(), [_request([(80, 200)])], log_path=tmp_path / "run"
+        )
+
+
+def test_stop_edge_must_be_visible(tmp_path):
+    """Visible through the start of minute 149 but not at 150: the
+    observation ends at 149, not at 150 inside the keepout."""
+    proc = _processor(lambda m, roll: m < 150)
+    result = proc.add_observations(
+        _calendar(), [_request([(80, 200)])], log_path=tmp_path / "run"
+    )
+    assert _added(result) == [("0001", 80, 149)]
+
+
+def test_errors_from_an_earlier_run_do_not_count(tmp_path):
+    """Continuing an earlier run's log resets its error count; a log
+    started with start_run_log for this call keeps the caller's errors."""
+    proc = _processor()
+    del proc._print  # the real logger this time
+    proc._setup_run_logging(_calendar(), False, tmp_path / "first")
+    proc._print("ERROR: from an earlier run")
+    assert proc.run_error_count == 1
+    counts = []
+
+    def stamp(calendar, settings, **kwargs):
+        counts.append(proc.run_error_count)
+        return calendar
+
+    proc._validate_and_stamp = stamp
+    proc.add_observations(_calendar(), [_request([(80, 200)])])
+    assert counts == [0]
+
+    log = proc.start_run_log(_calendar(), log_path=tmp_path / "second")
+    log.error("ERROR: while preparing the requests")
+    proc.add_observations(_calendar(), [_request([(80, 200)])])
+    assert counts == [0, 1]
+    for handler in list(proc.logger.handlers):
+        handler.close()
+
+
+def test_overrides_do_not_carry_over_and_are_restored_on_error(tmp_path):
+    proc = _processor()
+    proc.occultation_overrides = ["X"]
+    calendar = _calendar()
+    calendar.metadata = {"scheduler_settings": {"Occultation_Overrides": "Y"}}
+    proc.add_observations(
+        calendar, [_request([(80, 200)])], log_path=tmp_path / "run"
+    )
+    assert proc.occultation_overrides == ["X", "Y", "TOO"]
+    assert proc._overrides_occultation("TOO")
+
+    # The next call drops the earlier call's target, keeps the processor's.
+    proc.add_observations(
+        _calendar(),
+        [_request([(80, 200)], target="OTHER")],
+        log_path=tmp_path / "run",
+    )
+    assert proc.occultation_overrides == ["X", "OTHER"]
+    assert not proc._overrides_occultation("TOO")
+
+    with pytest.raises(ValueError):
+        proc.add_observations(
+            _calendar(),
+            [
+                _request(
+                    [(80, 200)], target="THIRD", min_observations_per_window=9
+                )
+            ],
+            log_path=tmp_path / "run",
+        )
+    assert proc.occultation_overrides == ["X", "OTHER"]
+    assert not proc._overrides_occultation("THIRD")
+
+
 def test_split_slot_shares_out_equally():
     proc = _processor()
     visible = np.ones(200, dtype=bool)
@@ -316,8 +405,16 @@ def test_header_round_trip_and_from_calendar(tmp_path):
         min_power_frac=0.68,
         max_movement_minutes=45,
         drop_priority0=True,
+        mars_min=30,
+        jupiter_min=5,
+        st1_earthlimb_min=20,
+        st2_earthlimb_min=14,
     )
     settings = proc._settings_for_header()
+    assert settings["Mars_Min_Deg"] == "30"
+    assert settings["Jupiter_Min_Deg"] == "5"
+    assert settings["ST1_Earthlimb_Min_Deg"] == "20"
+    assert settings["ST2_Earthlimb_Min_Deg"] == "14"
     calendar = ScienceCalendar(
         metadata={
             "valid_from": "2026-01-01T00:00:00.000",
@@ -338,6 +435,8 @@ def test_header_round_trip_and_from_calendar(tmp_path):
 
     rebuilt = ScheduleProcessor.from_calendar(parsed)
     assert rebuilt._settings_for_header() == settings
+    assert rebuilt.visibility.st2_earthlimb_min.to_value(u.deg) == 14
+    assert rebuilt.visibility.mars_min.to_value(u.deg) == 30
     assert rebuilt.occultation_overrides == ["Titan", "TOI-5349"]
     assert rebuilt.earthlimb_gap_tolerance_start_buffer == 7.5
     assert rebuilt.st_gap_tolerance == 16
@@ -347,6 +446,26 @@ def test_header_round_trip_and_from_calendar(tmp_path):
     assert (
         ScheduleProcessor.from_calendar(parsed, roll_step=5.0).roll_step == 5
     )
+
+
+def test_from_calendar_warns_on_an_older_header():
+    """A header without Mars_Min_Deg predates the newer keepouts."""
+    calendar = ScienceCalendar(
+        metadata={
+            "valid_from": "2026-01-01T00:00:00.000",
+            "expires": "2026-01-08T00:00:00.000",
+            "tle_line1": TLE1,
+            "tle_line2": TLE2,
+            "scheduler_settings": {"Sun_Min_Deg": "91"},
+        },
+        visits=[],
+    )
+    with pytest.warns(UserWarning, match="predates v1.7.1"):
+        ScheduleProcessor.from_calendar(calendar)
+    # Given explicitly, nothing to warn about.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ScheduleProcessor.from_calendar(calendar, st2_earthlimb_min=14)
 
 
 def test_from_calendar_needs_a_short_term_calendar():

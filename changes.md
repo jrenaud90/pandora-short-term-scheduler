@@ -4,6 +4,12 @@
 - New `ScheduleProcessor.add_observations()` with `additions.ObservationRequest`: places observations in idle time under the header's keepouts, gap tolerances and start buffers, one roll per target per visit, each joining an existing visit; ToOs fly the standard keepouts (added to `Occultation_Overrides`) and are `VisitMain` only where a visit had none.
 - New `shortschedule.targets`: solar system bodies via JPL Horizons; stars via SIMBAD (with proper motion); transit ephemerides via the NASA Exoplanet Archive; transit windows. Needs network access.
 - Refactors: `_idle_layout` (shared with the high-priority additions), `_validate_and_stamp` (end of a run), `_refine_edges_to_second(only=...)`.
+- The header also records `Mars_Min_Deg`, `Jupiter_Min_Deg` and, when set, `ST1_Earthlimb_Min_Deg` / `ST2_Earthlimb_Min_Deg`, and `from_calendar` reads them back. A header without `Mars_Min_Deg` (written before this) gets a warning: those keepouts take the `pandoravisibility` defaults unless passed to `from_calendar`.
+- `add_observations` fixes:
+  - Minutes no roll sees are never used (warning); an observation could be placed with no roll, its star-tracker keepouts unchecked.
+  - An added observation's stop edge must be visible too: its last minute is visible at both ends. It could end up to a minute inside a keepout when `refine_edges_to_second` is off.
+  - Continuing an earlier run's log resets the error count, so that run's errors no longer mark the new calendar INVALID. A log started with `start_run_log` for the call keeps the errors logged into it.
+  - `occultation_overrides` is rebuilt each call from the processor's own, the calendar's `Occultation_Overrides` and the requests; an earlier call's targets no longer carry over, and a call that raises restores the previous overrides.
 
 ## v1.7.0 (2026-11-19)
 - **Breaking:** `priority_0_earthlimb_min` is renamed `occultation_earthlimb_min` (the old keyword raises `TypeError`) and now applies to every target except its visit's main target, whatever its priority. Also renamed: `priority_0_visibility` -> `occultation_visibility` (also the `get_best_roll_per_visit` kwarg), `_visibility_for_priority(priority)` -> `_visibility_for(seq)`, header `Priority_0_Earthlimb_Min_Deg` -> `Occultation_Earthlimb_Min_Deg`.
