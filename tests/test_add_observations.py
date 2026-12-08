@@ -242,6 +242,97 @@ def test_replace_priority0_drops_remainders_under_8_min(tmp_path):
     assert any("C (visit 0002" in m and "dropped" in m for m in proc.printed)
 
 
+def test_replace_priority0_per_request(tmp_path):
+    """A request's own replace_priority0 wins over the call's, either way."""
+    proc = _processor()
+    result = proc.add_observations(
+        _calendar(),
+        [_request([(50, 230)], replace_priority0=True)],
+        log_path=tmp_path / "run",
+    )
+    assert _added(result) == [("0001", 60, 230)]
+
+    proc = _processor()
+    result = proc.add_observations(
+        _calendar(),
+        [_request([(50, 230)], replace_priority0=False)],
+        replace_priority0=True,
+        log_path=tmp_path / "run",
+    )
+    assert _added(result) == [("0001", 80, 200)]
+    assert not any("REPLACE PRIORITY 0" in m for m in proc.printed)
+
+
+def _priorities(calendar):
+    return [
+        (
+            int(np.rint((s.start_time - T0).to_value(u.min))),
+            s.priority,
+        )
+        for visit in calendar.visits
+        for s in visit.sequences
+        if s.target == "TOO"
+    ]
+
+
+def test_priority_spans_raise_the_transit_and_its_neighbours(tmp_path):
+    """Free time 80-200 and 240-300 in 20 min parts. The span 125-135 sits
+    in 120-140: that one, 100-120 and 140-160 fly at priority 2. The span
+    205-215 is inside C, so no observation overlaps it; its neighbours
+    180-200 and 240-260 are raised. A span outside every window does
+    nothing."""
+    proc = _processor()
+    spans = [
+        (T0 + a * u.min, T0 + b * u.min)
+        for a, b in [(125, 135), (205, 215), (400, 410)]
+    ]
+    result = proc.add_observations(
+        _calendar(),
+        [_request([(80, 300)], max_duration_min=20, priority_spans=spans)],
+        log_path=tmp_path / "run",
+    )
+    raised = {100, 120, 140, 180, 240}
+    assert _priorities(result) == [
+        (start, 2 if start in raised else 1)
+        for start in [80, 100, 120, 140, 160, 180, 240, 260, 280]
+    ]
+    assert sum("raised from 1 for" in m for m in proc.printed) == 5
+
+    # Already priority 2: stays 2, and nothing is reported as raised.
+    proc = _processor()
+    result = proc.add_observations(
+        _calendar(),
+        [
+            _request(
+                [(80, 200)],
+                priority=2,
+                max_duration_min=20,
+                priority_spans=spans[:1],
+            )
+        ],
+        log_path=tmp_path / "run",
+    )
+    assert {p for _, p in _priorities(result)} == {2}
+    assert not any("raised from" in m for m in proc.printed)
+
+
+def test_raised_by_spans_per_window():
+    """Each window only answers for spans overlapping it."""
+    edges = [
+        (T0 + a * u.min, T0 + b * u.min)
+        for a, b in [(0, 10), (20, 30), (40, 50), (60, 70)]
+    ]
+    window = (T0, T0 + 70 * u.min)
+    raised = ScheduleProcessor._raised_by_spans(
+        [(T0 + 32 * u.min, T0 + 38 * u.min)], window, edges
+    )
+    assert sorted(raised) == [1, 2]
+    raised = ScheduleProcessor._raised_by_spans(
+        [(T0 + 80 * u.min, T0 + 90 * u.min)], window, edges
+    )
+    assert raised == {}
+
+
 def test_roll_of_a_visit_that_already_flies_the_target(tmp_path):
     """0001 already flies TOO at roll 77: minutes that would join 0001
     (closer to it) fly 77, the rest the searched roll (0), so the gap is

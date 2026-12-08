@@ -12,7 +12,7 @@ star ROIs that go with it, onto an observation.
 # Standard library
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Third-party
 from astropy.coordinates import SkyCoord
@@ -61,6 +61,14 @@ class ObservationRequest:
     max_duration_min : float or None
         Longest observation, in minutes; a longer stretch is split into
         equal parts. None for no limit.
+    replace_priority0 : bool or None
+        Whether this target may take minutes from priority-0
+        observations. None follows the ``replace_priority0`` given to
+        ``add_observations``.
+    priority_spans : list of (Time, Time)
+        Spans, such as predicted transits, flown one priority higher (at
+        most 2): in each window, the observations overlapping a span, the
+        last one before it and the first one after it.
     """
 
     target: str
@@ -72,6 +80,8 @@ class ObservationRequest:
     max_observations_per_window: int | None = None
     min_duration_min: float = 8.0
     max_duration_min: float | None = None
+    replace_priority0: bool | None = None
+    priority_spans: list[tuple[Time, Time]] = field(default_factory=list)
 
 
 def _set_child(parent: ET.Element, tag: str, text: str) -> ET.Element:

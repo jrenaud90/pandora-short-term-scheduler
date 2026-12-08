@@ -12,6 +12,8 @@
   - Continuing an earlier run's log resets the error count, so that run's errors no longer mark the new calendar INVALID. A log started with `start_run_log` for the call keeps the errors logged into it.
   - A window where fewer than `min_observations_per_window` fit is skipped with a warning (nothing added there) instead of raising `ValueError`; the other windows and requests still run.
   - `occultation_overrides` is rebuilt each call from the processor's own, the calendar's `Occultation_Overrides` and the requests; an earlier call's targets no longer carry over, and a call that raises restores the previous overrides.
+- `ObservationRequest.replace_priority0` sets per request whether it may take priority-0 time (None follows the `add_observations` argument). In `ToO_adder.py` this is the per-ToO key `replace_pri0` (default False), replacing the script-wide setting; `add_targets_of_opportunity` no longer takes `replace_pri0`.
+- `ObservationRequest.priority_spans`: observations overlapping a span, and the last one before and first one after it in the same window, fly one priority higher (at most 2); the log says which and why. ToOs with `align_on_transits` use their chosen transits (first to last contact, widened by the mid-transit uncertainty).
 
 ## v1.7.0 (2026-11-19)
 - **Breaking:** `priority_0_earthlimb_min` is renamed `occultation_earthlimb_min` (the old keyword raises `TypeError`) and now applies to every target except its visit's main target, whatever its priority. Also renamed: `priority_0_visibility` -> `occultation_visibility` (also the `get_best_roll_per_visit` kwarg), `_visibility_for_priority(priority)` -> `_visibility_for(seq)`, header `Priority_0_Earthlimb_Min_Deg` -> `Occultation_Earthlimb_Min_Deg`.

@@ -47,6 +47,7 @@ TOO_DEFAULTS = {
     "ra": None,
     "dec": None,
     "priority": 0,
+    "replace_pri0": False,
     "rois": None,
     "visible_properties": None,
     "nirda_properties": None,
@@ -299,14 +300,22 @@ def _transit_ephemeris(too, log) -> dict:
 
 
 def _visit_windows(too, target, start, stop, reference, log):
+    """The ToO's visit windows, and the transits it flies one priority up.
+
+    Returns ``(windows, transits)``: the windows clipped to the calendar,
+    and with ``align_on_transits`` each chosen transit as (first contact,
+    last contact) widened by its mid-transit uncertainty (empty
+    otherwise).
+    """
     name = too["target_name"]
+    spans = []
     if too["visit_windows"]:
         windows = _clip(too["visit_windows"], start, stop)
         log.info(
             f"ToO: {name}: {len(windows)} visit window(s) given (inside the "
             "calendar)."
         )
-        return windows
+        return windows, spans
 
     min_visits = too["min_visits"] or 0
     max_visits = too["max_visits"]
@@ -322,12 +331,22 @@ def _visit_windows(too, target, start, stop, reference, log):
             ).astype(int)
             transits = [transits[k] for k in keep]
         for transit in transits:
+            sigma = transit["sigma_min"] * u.min
+            spans.append(
+                (
+                    transit["first_contact"] - sigma,
+                    transit["last_contact"] + sigma,
+                )
+            )
             log.info(
                 f"ToO: {name}: transit epoch {transit['epoch']}, mid "
                 f"{transit['mid'].isot[:19]} (+/- "
                 f"{transit['sigma_min']:.1f} min), window "
                 f"{transit['start'].isot[:16]} to "
-                f"{transit['stop'].isot[:16]}."
+                f"{transit['stop'].isot[:16]}; priority "
+                f"{min(int(too['priority']) + 1, 2)} from "
+                f"{spans[-1][0].isot[:16]} to {spans[-1][1].isot[11:16]} "
+                "and for the observation on either side."
             )
         windows = _clip(
             [(t["start"], t["stop"]) for t in transits], start, stop
@@ -345,7 +364,7 @@ def _visit_windows(too, target, start, stop, reference, log):
             f"{name}: {len(windows)} {kind} visit window(s) in the calendar, "
             f"under min_visits={min_visits}."
         )
-    return windows
+    return windows, spans
 
 
 # ==========================================================================
@@ -430,13 +449,20 @@ def build_request(
             f"{too['target_name']}: priority must be 0, 1 or 2, got "
             f"{too['priority']!r}."
         )
+    if not isinstance(too["replace_pri0"], (bool, np.bool_)):
+        raise ValueError(
+            f"{too['target_name']}: replace_pri0 must be True or False, got "
+            f"{too['replace_pri0']!r}."
+        )
     start, stop = calendar_span
     reference = start + (stop - start) / 2
     target = _target_source(too, calendar_span, reference, visibility, log)
     sources = _roi_sources(
         too, target, calendar_span, reference, visibility, fov_arcmin, log
     )
-    windows = _visit_windows(too, target, start, stop, reference, log)
+    windows, transits = _visit_windows(
+        too, target, start, stop, reference, log
+    )
     name = clean_target_name(too["target_name"])
 
     def coordinates(time: Time) -> SkyCoord:
@@ -453,7 +479,9 @@ def build_request(
         f"ToO: {name}: priority {too['priority']}, RA "
         f"{here[0].ra.deg:.6f}, Dec {here[0].dec.deg:.6f} (at "
         f"{reference.isot[:16]}), {len(sources)} ROI(s), "
-        f"{len(windows)} visit window(s)."
+        f"{len(windows)} visit window(s), "
+        + ("may" if too["replace_pri0"] else "may not")
+        + " replace priority 0s."
     )
     return ObservationRequest(
         target=name,
@@ -471,6 +499,8 @@ def build_request(
         max_duration_min=(
             None if too["obs_max_min"] is None else float(too["obs_max_min"])
         ),
+        replace_priority0=bool(too["replace_pri0"]),
+        priority_spans=transits,
     )
 
 
@@ -529,7 +559,6 @@ def add_targets_of_opportunity(
     toos: list[dict],
     default_vis: dict,
     default_nir: dict,
-    replace_pri0: bool = False,
     fov_arcmin: float = 20.0,
     pass_data_volume_mb: float | None = None,
     make_plots: bool = True,
@@ -539,7 +568,8 @@ def add_targets_of_opportunity(
 
     Writes, next to ``calendar_path``: the new calendar (revision + 1), its
     ``.log`` / ``.errors.log``, ``.diag`` and (with ``make_plots``) the
-    plots. Returns the new calendar's path.
+    plots. Returns the new calendar's path. Whether each ToO may take
+    priority-0 time is its own ``replace_pri0``.
     """
     calendar_path = Path(calendar_path)
     output = next_revision_path(calendar_path)
@@ -561,9 +591,7 @@ def add_targets_of_opportunity(
         )
         for entry in toos
     ]
-    result = processor.add_observations(
-        calendar, requests, replace_priority0=replace_pri0
-    )
+    result = processor.add_observations(calendar, requests)
 
     XMLWriter().write_calendar(result, output_path=str(output))
     processor.generate_diagnostics(

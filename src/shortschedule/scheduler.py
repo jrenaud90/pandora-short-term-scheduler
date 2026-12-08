@@ -1827,6 +1827,9 @@ class ScheduleProcessor:
           first (then the one taking the fewest priority-0 minutes, then the
           earliest). With fewer than ``min_observations_per_window`` the
           window gets none, with a warning.
+        - The priority: the request's, except one higher (at most 2) for
+          the observations overlapping one of its ``priority_spans`` and
+          the last one before and first one after that span.
         - Each observation joins an existing visit, so the calendar stays in
           time order: the visit of a priority-0 observation it replaces,
           otherwise the visit it falls in, otherwise the visit before or
@@ -1861,7 +1864,8 @@ class ScheduleProcessor:
             What to add, in priority order.
         replace_priority0 : bool, optional
             Let the additions take minutes from priority-0 observations
-            (default False: idle time only).
+            (default False: idle time only). A request whose own
+            ``replace_priority0`` is set uses that instead.
         log_path : str or Path, optional
             Base path for the ``.log`` and ``.errors.log`` files. Without
             it, a log already started with :meth:`start_run_log` is
@@ -2058,7 +2062,11 @@ class ScheduleProcessor:
 
         See :meth:`add_observations`; ``state`` carries what earlier windows
         did (``had_main``, ``added``, ``changed``, ``number``).
+        ``request.replace_priority0``, when set, overrides
+        ``replace_priority0``.
         """
+        if request.replace_priority0 is not None:
+            replace_priority0 = bool(request.replace_priority0)
         layout = self._idle_layout(calendar)
         times, n_minutes = layout["times"], layout["n_minutes"]
         originals, spans = layout["originals"], layout["spans"]
@@ -2210,13 +2218,22 @@ class ScheduleProcessor:
             )
             placed = []
 
+        raised = self._raised_by_spans(
+            request.priority_spans,
+            window,
+            [(times[start], times[stop]) for start, stop, *_ in placed],
+        )
+
         first_added = len(state["added"])
-        for start, stop, host, slot_roll, taken in placed:
+        for index, (start, stop, host, slot_roll, taken) in enumerate(placed):
             state["number"] += 1
+            priority = int(request.priority)
+            if index in raised:
+                priority = min(priority + 1, 2)
             seq = ObservationSequence(
                 id=f"N{state['number']:03d}",
                 target=request.target,
-                priority=int(request.priority),
+                priority=priority,
                 start_time=times[start],
                 stop_time=times[stop],
                 ra=0.0,
@@ -2247,7 +2264,14 @@ class ScheduleProcessor:
             state["added"].append(seq)
             self._print(
                 f"{self._seq_prefix(host.id, seq)} | ADD: {stop - start} min, "
-                f"priority {seq.priority}, joined visit {host.id}"
+                f"priority {seq.priority}"
+                + (
+                    f" (raised from {int(request.priority)} for "
+                    f"{raised[index]})"
+                    if index in raised and seq.priority != request.priority
+                    else ""
+                )
+                + f", joined visit {host.id}"
                 + (
                     ""
                     if slot_roll is None
@@ -2269,6 +2293,51 @@ class ScheduleProcessor:
                 "sequences": state["added"][first_added:],
             }
         )
+
+    @staticmethod
+    def _raised_by_spans(
+        spans: list[tuple[Time, Time]],
+        window: tuple[Time, Time],
+        edges: list[tuple[Time, Time]],
+    ) -> dict[int, str]:
+        """Which of a window's observations fly one priority higher.
+
+        For each span overlapping ``window``: the observations overlapping
+        it, the last one ending before it and the first one starting after
+        it. A span no observation overlaps still raises its two
+        neighbours.
+
+        Parameters
+        ----------
+        spans : list of (Time, Time)
+            ``ObservationRequest.priority_spans``.
+        window : (Time, Time)
+            The window being served.
+        edges : list of (Time, Time)
+            Start and stop of the window's observations, in time order.
+
+        Returns
+        -------
+        dict
+            Index into ``edges`` to the span that raised it, as
+            ``"YYYY-MM-DDTHH:MM to HH:MM"``.
+        """
+        raised: dict[int, str] = {}
+        for span_start, span_stop in spans:
+            if span_start >= window[1] or span_stop <= window[0]:
+                continue
+            label = f"{span_start.isot[:16]} to {span_stop.isot[11:16]}"
+            before = [k for k, (_, b) in enumerate(edges) if b <= span_start]
+            after = [k for k, (a, _) in enumerate(edges) if a >= span_stop]
+            chosen = [
+                k
+                for k, (a, b) in enumerate(edges)
+                if a < span_stop and b > span_start
+            ]
+            chosen += before[-1:] + after[:1]
+            for k in chosen:
+                raised.setdefault(k, label)
+        return raised
 
     def _request_roll(
         self, coord: SkyCoord, times: Any, label: str
