@@ -84,12 +84,10 @@ def get_best_roll_per_visit(
         Target name to the visibility result at the roll held, per scored
         minute, with ``roll_deg``, ``roll_score`` and the trace fields
         reduced to one value, and ``scheduled`` (which scored minutes were
-        scheduled), ``n_scheduled_visible`` and ``trace_blocked`` added.
-        ``visible`` is the raw verdict, without tolerated gaps. Zero
-        scheduled minutes visible means no roll can observe the target and
-        the fallback attitude was written. ``trace_blocked`` is True when
-        some roll sees a scored minute but every such roll fails the NIRDA
-        trace check.
+        scheduled), ``n_scheduled_visible`` and ``blocked_by`` added
+        (see :func:`search_roll`). ``visible`` is the raw verdict, without
+        tolerated gaps. Zero scheduled minutes visible means no roll can
+        observe the target and the fallback attitude was written.
     """
     by_target: dict[str, list] = {}
     for seq in visit.sequences:
@@ -184,7 +182,24 @@ def search_roll(
     dict
         ``Visibility.get_visibility`` fields at the roll held, per minute,
         with ``roll_deg``, ``roll_score`` and the ``trace_*`` fields
-        reduced to one value, plus ``trace_blocked``.
+        reduced to one value, plus:
+
+        blocked_by : list of str
+            When no roll sees anything: the roll criteria set to "drop"
+            that, given up together (least important first), would let
+            some roll see the target. Empty when something is visible, or
+            when nothing would be visible without them either (the
+            boresight is blocked).
+        failures : dict
+            From the roll table only: criterion name to an (n_minutes,)
+            bool, True where the roll held fails it, whatever its
+            reaction.
+        reactions : dict
+            From the roll table only: criterion name to its reaction.
+        metrics : dict
+            From the roll table only: criterion name to an (n_minutes,)
+            float, its metric at the roll held (mean solar power, trackers
+            passing, trace margin in px, radiator-Sun angle in deg).
     """
     n_minutes = len(times)
     if weights is None:
@@ -216,17 +231,24 @@ def search_roll(
             getattr(model, "roll_duration_tolerance", 0.0),
         )
         if row is not None:
-            return {**_table_result(table, row), "trace_blocked": False}
+            return {**_table_result(table, row), "blocked_by": []}
         # Nothing visible at any roll: pandoravisibility's fallback
-        # attitude. Blocked by the trace when giving up the trace alone,
-        # on every roll measured, would leave something visible.
+        # attitude. Which "drop" criteria stand in the way is found on
+        # every roll, measured on every criterion.
         result = _reduce(
             model.get_visibility(coord, times, optimize_roll=True, **options)
         )
         full = model.get_roll_table(coord, times, prune=False, **options)
-        result["trace_blocked"] = "trace" in full.passed and bool(
-            usable(full, full.visible(relax={"trace"})).any()
-        )
+        blocked_by: list[str] = []
+        for criterion in reversed(full.criteria):
+            if criterion.reaction != "drop":
+                continue
+            blocked_by.append(criterion.name)
+            if usable(full, full.visible(relax=set(blocked_by))).any():
+                break
+        else:
+            blocked_by = []
+        result["blocked_by"] = blocked_by
         return result
 
     result = _reduce(
@@ -235,12 +257,13 @@ def search_roll(
     # A roll failing the NIRDA trace check is reported with nothing
     # visible. Asking again at that fixed roll, which skips the trace
     # check, tells a trace rejection from a target no roll can see.
-    result["trace_blocked"] = False
+    result["blocked_by"] = []
     if not result.get("trace_ok", True):
         fixed = model.get_visibility(
             coord, times, roll=result["roll_deg"] * u.deg
         )
-        result["trace_blocked"] = bool(np.any(fixed["visible"]))
+        if np.any(fixed["visible"]):
+            result["blocked_by"] = ["trace"]
     return result
 
 
@@ -359,6 +382,20 @@ def _table_result(table: Any, row: int) -> dict:
             else np.full(n_minutes, np.nan)
         ),
         "trace_ok": True,
+        "reactions": {c.name: c.reaction for c in table.criteria},
+        "metrics": {
+            c.name: np.broadcast_to(
+                np.asarray(table.metric[c.name][row], dtype=float),
+                (n_minutes,),
+            ).copy()
+            for c in table.criteria
+        },
+        "failures": {
+            c.name: np.broadcast_to(
+                ~table.passed[c.name][row], (n_minutes,)
+            ).copy()
+            for c in table.criteria
+        },
     }
     if "trace" in table.score:
         scores = table.score["trace"]

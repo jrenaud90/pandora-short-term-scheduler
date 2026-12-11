@@ -320,7 +320,8 @@ def test_the_table_path_holds_the_roll_select_roll_picks():
     assert visit.sequences[0].roll == result["roll_deg"]
     np.testing.assert_array_equal(result["visible"], table.visible()[row])
     assert result["n_scheduled_visible"] == result["visible"].sum()
-    assert result["trace_blocked"] is False
+    assert result["blocked_by"] == []
+    assert set(result["failures"]) == set(result["reactions"])
     assert np.isfinite(result["roll_score"])
 
 

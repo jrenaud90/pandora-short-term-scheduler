@@ -174,6 +174,8 @@ class ScheduleProcessor:
         st_earthlimb_min: float | None = None,
         st1_earthlimb_min: float | None = None,
         st2_earthlimb_min: float | None = None,
+        radiator_sun_min: float | None = 60.0,
+        occultation_radiator_sun_min: float | None = 90.0,
         roll_step: float = 1.0,
         min_power_frac: float = 0.7,
         max_movement_minutes: int = 45,
@@ -186,10 +188,13 @@ class ScheduleProcessor:
         st_gap_tolerance_start_buffer: int = 7.5,
         use_dynamic_earthlimb: bool | None = None,
         use_trace_sweep: bool | None = None,
-        trace_contamination_tol: float | None = None,
         nirda_roi_x: int | None = None,
         nirda_roi_y: int | None = None,
-        drop_observations_based_on_trace: bool = False,
+        power_reaction: str = "drop",
+        star_tracker_reaction: str = "drop",
+        trace_reaction: str = "warn",
+        radiator_reaction: str = "warn",
+        radiator_occultation_reaction: str = "warn",
         target_list_dir: str | None = None,
         transit_middle_frac: float = 0.75,
         transit_duration_constraint_min: float = 15.0,
@@ -319,6 +324,15 @@ class ScheduleProcessor:
         st_sun_min, st_moon_min, st_earthlimb_min, st1_earthlimb_min,
         st2_earthlimb_min : float, optional
             Additional constraints for star trackers.
+        radiator_sun_min : float, optional
+            Smallest angle (degrees) between the radiator (body +X) and the
+            Sun for the main target of a visit (default 60). ``None`` or 0
+            switches the check off. What a failure does is
+            ``radiator_reaction``.
+        occultation_radiator_sun_min : float, optional
+            The same for every target that flies the occultation model (see
+            ``occultation_earthlimb_min``; default 90), with
+            ``radiator_occultation_reaction``.
         roll_step : float, optional
             Roll-angle sweep resolution in degrees (default 1.0).
         min_power_frac : float, optional
@@ -400,29 +414,28 @@ class ScheduleProcessor:
             switching the wedge on. Passing ``False`` selects the
             flat or day/night limb instead.
         use_trace_sweep : bool, optional
-            If True, the roll search rejects rolls where neighbor stars'
-            NIRDA traces contaminate the target's spectrum by more than
-            ``trace_contamination_tol``, taking the best ranked roll that
-            passes. A target that some roll could see but no such roll
-            passes is handled by ``drop_observations_based_on_trace``.
+            If True, the roll search judges every roll on the NIRDA trace
+            keep-out (neighbor stars' traces too close to the target's; see
+            ``pandoravisibility.trace.keepout``), with ``trace_reaction``.
             Needs the gaiaoffline database. ``None`` (default) defers to
             ``pandoravisibility``, which currently switches it on.
-        trace_contamination_tol : float, optional
-            Largest acceptable trace contamination: the worst extraction
-            row's neighbor flux over the target's, within the roll
-            uncertainty. ``None`` (default) defers to ``pandoravisibility``
-            (currently 1e-3).
         nirda_roi_x, nirda_roi_y : int, optional
             NIRDA ROI size in pixels (across and along the dispersion) that
             clips which neighbor light the trace check counts. ``None``
             (default) defers to ``pandoravisibility`` (currently 80 x 256).
-        drop_observations_based_on_trace : bool, optional
-            What happens to a target in a visit that some roll could see
-            but where every such roll fails the trace check. True drops
-            its observations from that visit (and the visit if that empties
-            it), logged as a warning, before trimming and growth so
-            neighbors can use the time. False (default) keeps them at the
-            best ranked roll, trace failure and all, logged as an error.
+        power_reaction, star_tracker_reaction, trace_reaction,
+        radiator_reaction, radiator_occultation_reaction : str, optional
+            What failing each roll criterion does, in order of importance:
+            ``min_power_frac`` (default "drop"), the star tracker keep-outs
+            ("drop"), the NIRDA trace keep-out ("warn") and the radiator
+            keep-out ("warn", and "warn" for the occultation model).
+            "drop" makes the failing minutes not visible, so no roll that
+            fails is chosen while another sees the target; a target that
+            no roll sees for these alone leaves its visit (and the visit if
+            that empties it), logged as a warning, before trimming and
+            growth so neighbors can use the time. "warn" only lowers a
+            roll's score and logs a warning when the roll held fails.
+            "ignore" is "warn" without the warning.
         target_list_dir : str or Path, optional
             A PandoraTargetList checkout (or its ``target_definition_files``
             directory) whose transit ephemerides switch on the transit
@@ -500,9 +513,15 @@ class ScheduleProcessor:
             earthlimb_night_min=self._to_deg(earthlimb_night_min),
             use_dynamic_earthlimb=use_dynamic_earthlimb,
             use_trace_sweep=use_trace_sweep,
-            trace_contamination_tol=trace_contamination_tol,
             nirda_roi_x=nirda_roi_x,
             nirda_roi_y=nirda_roi_y,
+            radiator_sun_min=self._to_deg(radiator_sun_min),
+            roll_reactions={
+                "power": power_reaction,
+                "star_tracker": star_tracker_reaction,
+                "trace": trace_reaction,
+                "radiator": radiator_reaction,
+            },
         )
         # Strip None entries so Visibility uses its own class-level defaults
         # for any constraint the caller left unset.
@@ -510,10 +529,23 @@ class ScheduleProcessor:
         self.visibility = Visibility(tle_line1, tle_line2, **_kw)
 
         # Targets other than their visit's main target may be held further
-        # off the Earth limb so the spacecraft can dissipate more heat.
-        # Every other keepout, the star trackers included, is unchanged
-        def _flat_earthlimb_model(angle):
-            flat_kw = dict(_kw)
+        # off the Earth limb, and keep the radiator further from the Sun,
+        # so the spacecraft can dissipate more heat. Every other keepout,
+        # the star trackers included, is unchanged
+        occultation_kw = {
+            **_kw,
+            "radiator_sun_min": self._to_deg(occultation_radiator_sun_min),
+            "roll_reactions": {
+                **_kw["roll_reactions"],
+                "radiator": radiator_occultation_reaction,
+            },
+        }
+        occultation_kw = {
+            k: v for k, v in occultation_kw.items() if v is not None
+        }
+
+        def _flat_earthlimb_model(angle, base=_kw):
+            flat_kw = dict(base)
             # Explicit None, not a pop: dropping the key lets Visibility
             # fall back to its own day/night defaults, which since v1.3.0
             # are real angles rather than None. Those would then override
@@ -525,11 +557,18 @@ class ScheduleProcessor:
             return Visibility(tle_line1, tle_line2, **flat_kw)
 
         self.occultation_earthlimb_min = occultation_earthlimb_min
-        self.occultation_visibility = (
-            None
-            if occultation_earthlimb_min is None
-            else _flat_earthlimb_model(occultation_earthlimb_min)
-        )
+        self.radiator_sun_min = radiator_sun_min
+        self.occultation_radiator_sun_min = occultation_radiator_sun_min
+        if occultation_earthlimb_min is not None:
+            self.occultation_visibility = _flat_earthlimb_model(
+                occultation_earthlimb_min, base=occultation_kw
+            )
+        elif occultation_kw != _kw:
+            self.occultation_visibility = Visibility(
+                tle_line1, tle_line2, **occultation_kw
+            )
+        else:
+            self.occultation_visibility = None
 
         # High-priority additions in free time, with their own flat limb.
         self.add_high_pri_observations = add_high_pri_observations
@@ -589,9 +628,11 @@ class ScheduleProcessor:
         # Roll sweep configuration
         self.roll_step = roll_step
         self.min_power_frac = min_power_frac
-        self.drop_observations_based_on_trace = (
-            drop_observations_based_on_trace
-        )
+        self.power_reaction = power_reaction
+        self.star_tracker_reaction = star_tracker_reaction
+        self.trace_reaction = trace_reaction
+        self.radiator_reaction = radiator_reaction
+        self.radiator_occultation_reaction = radiator_occultation_reaction
 
         # Priority-2 transit constraint; planet key to ephemeris, empty
         # (constraint off) without a PandoraTargetList.
@@ -722,10 +763,18 @@ class ScheduleProcessor:
         "Roll_Step_Deg": ("roll_step", float),
         "Min_Power_Frac": ("min_power_frac", float),
         "Use_Trace_Sweep": ("use_trace_sweep", "bool"),
-        "Trace_Contamination_Tol": ("trace_contamination_tol", float),
-        "Drop_Observations_Based_On_Trace": (
-            "drop_observations_based_on_trace",
-            "bool",
+        "Radiator_Sun_Min_Deg": ("radiator_sun_min", float),
+        "Occultation_Radiator_Sun_Min_Deg": (
+            "occultation_radiator_sun_min",
+            float,
+        ),
+        "Power_Reaction": ("power_reaction", str),
+        "Star_Tracker_Reaction": ("star_tracker_reaction", str),
+        "Trace_Reaction": ("trace_reaction", str),
+        "Radiator_Reaction": ("radiator_reaction", str),
+        "Radiator_Occultation_Reaction": (
+            "radiator_occultation_reaction",
+            str,
         ),
         "Transit_Middle_Frac": ("transit_middle_frac", float),
         "Transit_Duration_Constraint_Min": (
@@ -775,7 +824,9 @@ class ScheduleProcessor:
         constraint off, with a warning. Headers written before v1.7.1 lack
         the Mars, Jupiter and per-tracker Earth-limb keepouts; those take
         the ``pandoravisibility`` defaults unless given in ``overrides``,
-        with a warning.
+        with a warning. Headers written before v1.8.0 had no radiator
+        keepout, so it is off, and ``Drop_Observations_Based_On_Trace``
+        becomes ``trace_reaction`` "drop" (True) or "warn" (False).
 
         Parameters
         ----------
@@ -825,6 +876,15 @@ class ScheduleProcessor:
             kwargs["nirda_roi_x"], kwargs["nirda_roi_y"] = int(roi_x), int(
                 roi_y
             )
+        # Before v1.8.0: a trace drop switch, and no radiator keepout.
+        if "Drop_Observations_Based_On_Trace" in settings:
+            dropped = convert(
+                settings["Drop_Observations_Based_On_Trace"], "bool"
+            )
+            kwargs["trace_reaction"] = "drop" if dropped else "warn"
+        if "Radiator_Sun_Min_Deg" not in settings:
+            kwargs["radiator_sun_min"] = 0.0
+            kwargs["occultation_radiator_sun_min"] = 0.0
         kwargs.update(overrides)
         # Mars_Min_Deg is always written since v1.7.1; without it the header
         # is older and never recorded these keepouts.
@@ -2325,6 +2385,96 @@ class ScheduleProcessor:
                 raised.setdefault(k, label)
         return raised
 
+    # How the roll sweep log names each roll criterion.
+    _CRITERION_NAMES: ClassVar[dict[str, str]] = {
+        "power": "solar power floor",
+        "star_tracker": "star tracker keepouts",
+        "trace": "NIRDA trace keepout",
+        "radiator": "radiator Sun keepout",
+    }
+
+    def _report_roll(self, visit_id: str, target: str, result: dict) -> bool:
+        """Log what the roll criteria say of a target's held roll.
+
+        Parameters
+        ----------
+        visit_id, target : str
+            For the log lines.
+        result : dict
+            The target's entry from ``get_best_roll_per_visit``.
+
+        Returns
+        -------
+        bool
+            True when the target is to leave its visit: no roll sees it
+            for criteria set to "drop" alone.
+        """
+        label = f"Visit {visit_id} / {target}"
+        roll = result["roll_deg"]
+        # A model without a roll table reports no reactions; it only
+        # tells a trace rejection apart.
+        reactions = result.get("reactions") or {
+            "trace": getattr(self, "trace_reaction", "warn")
+        }
+        names = self._CRITERION_NAMES
+        blocked_by = result.get("blocked_by", [])
+        if blocked_by:
+            best = result.get("trace_best_score", np.nan)
+            detail = (
+                f", best trace score {best:.2f} at "
+                f"{result['trace_best_roll_deg']:.1f} deg"
+                if "trace" in blocked_by and np.isfinite(best)
+                else ""
+            )
+            failing = " and ".join(names.get(n, n) for n in blocked_by)
+            failure = (
+                f"{label}: every roll that sees it fails the {failing}"
+                f"{detail}"
+            )
+            if any(reactions.get(n) == "drop" for n in blocked_by):
+                self._print(f"WARNING: {failure}. Dropped.")
+                return True
+            if any(reactions.get(n) == "warn" for n in blocked_by):
+                self._print(
+                    f"WARNING: {failure}. Kept, flying {roll:.1f} deg."
+                )
+            return False
+        if result["n_scheduled_visible"] == 0:
+            self._print(
+                f"ERROR: {label}: no roll makes any scheduled minute "
+                f"visible; flying {roll:.1f} deg (best for the star "
+                "trackers alone, then for solar power)"
+            )
+            return False
+        counted = result["scheduled"] & np.asarray(result["visible"])
+        for name, fails in result.get("failures", {}).items():
+            bad = fails & counted
+            if reactions.get(name) != "warn" or not bad.any():
+                continue
+            worst = float(np.nanmin(result["metrics"][name][bad]))
+            if name == "power":
+                detail = f"mean solar power {worst:.2f}"
+            elif name == "trace":
+                detail = (
+                    f"margin {worst:.1f} px, trace score "
+                    f"{result.get('trace_score', np.nan):.2f}"
+                )
+            elif name == "radiator":
+                detail = (
+                    f"{int(bad.sum())} of {int(counted.sum())} visible "
+                    f"scheduled minutes, closest {worst:.1f} deg"
+                )
+            else:
+                detail = (
+                    f"{int(bad.sum())} of {int(counted.sum())} visible "
+                    "scheduled minutes"
+                )
+            self._print(
+                f"WARNING: {label}: roll {roll:.1f} deg fails the "
+                f"{names.get(name, name)} ({detail})."
+            )
+        return False
+
     def _request_roll(
         self, coord: SkyCoord, times: Any, label: str
     ) -> float | None:
@@ -3128,13 +3278,11 @@ class ScheduleProcessor:
 
         # One roll per target per visit, chosen by pandoravisibility and
         # written onto the sequences, so every pass below judges an
-        # observation at the roll it will fly. A target whose every
-        # observable roll fails the NIRDA trace check is reported, and with
-        # drop_observations_based_on_trace dropped from the visit here,
-        # before trimming and growth, so neighbors can use the time. A
-        # fixed roll is not trace checked, so later passes see a kept one
-        # as visible.
-        trace_dropped = 0
+        # observation at the roll it will fly. A roll criterion set to
+        # "warn" that the held roll fails is logged. A target that only
+        # criteria set to "drop" keep from every roll leaves its visit
+        # here, before trimming and growth, so neighbors can use the time.
+        criteria_dropped = 0
         for visit in self._progress(
             working_calendar.visits,
             desc="Roll sweep",
@@ -3155,7 +3303,7 @@ class ScheduleProcessor:
                 st_gap_tolerance=self.st_gap_tolerance,
                 earthlimb_gap_tolerance=self.earthlimb_gap_tolerance,
             )
-            blocked = set()
+            dropped = set()
             for target, result in visit_rolls.items():
                 trace_score = result.get("trace_score", np.nan)
                 self._print(
@@ -3170,50 +3318,21 @@ class ScheduleProcessor:
                         else ""
                     )
                 )
-                if result["trace_blocked"]:
-                    best_score = result.get("trace_best_score", np.nan)
-                    failure = (
-                        f"Visit {visit.id} / {target}: every roll that sees "
-                        "it fails the NIRDA trace keepout; flying "
-                        f"{result['roll_deg']:.1f} deg"
-                        + (
-                            f", best trace score {best_score:.2f} at "
-                            f"{result['trace_best_roll_deg']:.1f} deg"
-                            if np.isfinite(best_score)
-                            else ""
-                        )
-                    )
-                    if getattr(
-                        self, "drop_observations_based_on_trace", False
-                    ):
-                        blocked.add(target)
-                        self._print(f"WARNING: {failure}. Dropped.")
-                    else:
-                        self._print(
-                            f"ERROR: {failure}. Kept, flying "
-                            f"{result['roll_deg']:.1f} deg "
-                            "(drop_observations_based_on_trace is off)."
-                        )
-                elif result["n_scheduled_visible"] == 0:
-                    self._print(
-                        f"ERROR: Visit {visit.id} / {target}: no roll "
-                        "makes any scheduled minute visible; flying "
-                        f"{result['roll_deg']:.1f} deg (best for the star "
-                        "trackers alone, then for solar power)"
-                    )
-            if blocked:
-                kept = [s for s in visit.sequences if s.target not in blocked]
-                trace_dropped += len(visit.sequences) - len(kept)
+                if self._report_roll(visit.id, target, result):
+                    dropped.add(target)
+            if dropped:
+                kept = [s for s in visit.sequences if s.target not in dropped]
+                criteria_dropped += len(visit.sequences) - len(kept)
                 visit.sequences = kept
-        if trace_dropped:
+        if criteria_dropped:
             # Only visits the drop emptied can be empty here.
             working_calendar.visits = [
                 visit for visit in working_calendar.visits if visit.sequences
             ]
         if getattr(self, "gap_report", None):
             self.gap_report["processing_summary"][
-                "trace_dropped"
-            ] = trace_dropped
+                "criteria_dropped"
+            ] = criteria_dropped
 
         # Each priority-2 transit's coverage as the long-term calendar
         # placed it, at the rolls now held, for the report at the end.
@@ -6855,8 +6974,10 @@ class ScheduleProcessor:
             "Use_Dynamic_Earthlimb": str(
                 bool(getattr(nominal, "use_dynamic_earthlimb", False))
             ),
-            "Occultation_Earthlimb_Min_Deg": angle(
-                getattr(self, "occultation_visibility", None), "earthlimb_min"
+            "Occultation_Earthlimb_Min_Deg": (
+                None
+                if getattr(self, "occultation_earthlimb_min", None) is None
+                else f"{float(self.occultation_earthlimb_min):g}"
             ),
             "Occultation_Overrides": (
                 ",".join(self.occultation_overrides)
@@ -6884,14 +7005,28 @@ class ScheduleProcessor:
             ),
         }
         if getattr(nominal, "use_trace_sweep", False):
-            settings["Trace_Contamination_Tol"] = (
-                f"{float(nominal.trace_contamination_tol):g}"
-            )
             settings["Trace_NIRDA_ROI"] = (
                 f"{nominal.nirda_roi_x}x{nominal.nirda_roi_y}"
             )
-            settings["Drop_Observations_Based_On_Trace"] = str(
-                bool(getattr(self, "drop_observations_based_on_trace", False))
+        # The radiator angles as applied (0 is off); the occultation one is
+        # the nominal one when every target flies the nominal model.
+        occultation = getattr(self, "occultation_visibility", None) or nominal
+        settings["Radiator_Sun_Min_Deg"] = (
+            angle(nominal, "radiator_sun_min") or "0"
+        )
+        settings["Occultation_Radiator_Sun_Min_Deg"] = (
+            angle(occultation, "radiator_sun_min") or "0"
+        )
+        for name in (
+            "power",
+            "star_tracker",
+            "trace",
+            "radiator",
+            "radiator_occultation",
+        ):
+            # e.g. star_tracker -> Star_Tracker_Reaction
+            settings[f"{name.title()}_Reaction"] = getattr(
+                self, f"{name}_reaction", None
             )
         transit_on = bool(
             getattr(self, "transit_ephemerides", None)
@@ -7128,7 +7263,7 @@ class ScheduleProcessor:
                 "minutes_grown_at_stops": 0,
                 "minutes_taken_from_lower_priority": 0,
                 "priority_0_dropped": 0,
-                "trace_dropped": 0,
+                "criteria_dropped": 0,
                 "transit_changes_refused": 0,
                 "boundaries_clamped": 0,
                 "overlaps_repaired": 0,
