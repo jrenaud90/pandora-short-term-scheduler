@@ -82,11 +82,17 @@ scheduler = ScheduleProcessor(
     st_moon_min=15,  # min star-tracker Moon angle (deg)
     st_earthlimb_min=30,  # min star-tracker Earth-limb angle (deg)
     use_dynamic_earthlimb=True,  # Use dynamic DPC Earth Limb keepout flag.
-    use_trace_sweep=True,  # reject rolls where neighbor stars' NIRDA traces contaminate the target. Needs the gaiaoffline database.
-    trace_contamination_tol=1e-3,  # max worst-row neighbor/target flux in the NIRDA extraction aperture
+    radiator_sun_min=60,  # min angle between the radiator (body +X) and the Sun for each visit's main target (deg); 0 turns it off
+    occultation_radiator_sun_min=90,  # the same for every other target (those on the occultation keepouts)
+    use_trace_sweep=True,  # judge every roll on the NIRDA trace keep-out (neighbor stars' traces too close to the target's). Needs the gaiaoffline database.
     nirda_roi_x=80,  # NIRDA ROI columns (across the dispersion) the trace check counts light in
     nirda_roi_y=256,  # NIRDA ROI rows (along the dispersion) the trace check counts light in
-    drop_observations_based_on_trace=False,  # a target whose every observable roll fails the trace check: True drops it from that visit (warning), False keeps it at its best ranked roll (error)
+    # What failing each roll criterion does, in order of importance: "drop" makes the failing minutes not visible (a target no roll sees for these alone leaves its visit, with a warning); "warn" only lowers the roll's score and logs a warning when the roll flown fails; "ignore" is "warn" without the warning.
+    power_reaction="drop",  # min_power_frac
+    star_tracker_reaction="drop",  # star-tracker keepouts
+    trace_reaction="warn",  # NIRDA trace keep-out
+    radiator_reaction="warn",  # radiator_sun_min
+    radiator_occultation_reaction="warn",  # occultation_radiator_sun_min
     target_list_dir=Path(
         "C:\\", "Gits", "PandoraTargetList_og"
     ),  # PandoraTargetList checkout whose transit ephemerides hold priority-2 observations to their transits; None turns this off

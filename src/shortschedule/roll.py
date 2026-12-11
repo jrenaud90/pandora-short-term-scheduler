@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 from astropy import units as u
 from astropy.coordinates import SkyCoord
+from pandoravisibility.roll import select_roll
 
 # First-party/Local
 from .models import clean_target_name
@@ -212,8 +213,6 @@ def search_roll(
         "weights": weights,
     }
     if hasattr(model, "get_roll_table"):
-        # pandoravisibility >= 2.2.0, which a model with a roll table is
-        from pandoravisibility.roll import select_roll
 
         def usable(table, visible):
             return fill_tolerated_gaps(
