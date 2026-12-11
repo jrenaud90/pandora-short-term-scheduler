@@ -17,6 +17,7 @@ from astropy.time import Time, TimeDelta
 from shortschedule.models import ObservationSequence, ScienceCalendar, Visit
 from shortschedule.scheduler import ScheduleProcessor, _find_false_blocks
 from tests.doubles import answers_visibility
+from tests.test_roll import _gap_table
 
 # ================================================================
 # Helpers
@@ -1253,3 +1254,84 @@ class TestGapToleranceUsesObservationRoll:
         # would be the unsafe guess, so the gap is treated as intolerable.
         assert result is False
         assert "star-tracker check failed" in capsys.readouterr().out
+
+
+class _TableVis:
+    """A model with a roll table: ``table`` over the gap, rolls noted."""
+
+    def __init__(self, table):
+        self.table = table
+        self.asked = []
+
+    def get_roll_table(self, coord, times, *, rolls=None, **kwargs):
+        self.asked.append((len(times), rolls))
+        return self.table
+
+
+class TestGapToleranceFromTheTable:
+    """With a roll table, every minute of the gap is judged at its roll."""
+
+    def _processor(self, table, st=16, limb=6):
+        proc = ScheduleProcessor.__new__(ScheduleProcessor)
+        proc.visibility = _TableVis(table)
+        proc.earthlimb_gap_tolerance = limb
+        proc.st_gap_tolerance = st
+        return proc
+
+    def _tolerable(self, proc, n, roll=12.0):
+        coord = SkyCoord(10, 20, frame="icrs", unit="deg")
+        times = _make_time_grid(n + 4)
+        return proc._is_gap_tolerable(coord, times, 2, n, roll=roll)
+
+    def test_the_gap_minutes_at_the_flown_roll_are_asked(self):
+        proc = self._processor(_gap_table(limb=range(4), n=4))
+        assert self._tolerable(proc, 4) is True
+        assert proc.visibility.asked == [(4, 12.0 * u.deg)]
+
+    def test_a_later_minute_failing_the_sun_is_never_tolerated(self):
+        """The first dark minute alone would have said limb."""
+        proc = self._processor(_gap_table(limb=range(4), sun=[3], n=4))
+        assert self._tolerable(proc, 4) is False
+
+    def test_limits_follow_what_the_gap_touches(self):
+        limb_only = self._processor(_gap_table(limb=range(7), n=7))
+        assert self._tolerable(limb_only, 7) is False
+        trackers = self._processor(_gap_table(tracker=range(7), n=7))
+        assert self._tolerable(trackers, 7) is True
+        mixed = self._processor(
+            _gap_table(limb=[0, 1], tracker=range(2, 7), n=7)
+        )
+        assert self._tolerable(mixed, 7) is False
+
+    def test_without_a_roll_the_first_minute_rule_applies(self):
+        """No roll yet: the old path, which this stand-in cannot answer."""
+        proc = self._processor(_gap_table(limb=range(4), n=4))
+        assert self._tolerable(proc, 4, roll=None) is False
+        assert proc.visibility.asked == []
+
+
+class TestSharedPrecomputeWindow:
+    TLE1 = (
+        "1 67395U 80229J   26196.69732639  .00000000  00000-0  37770-3 0    00"
+    )
+    TLE2 = (
+        "2 67395  97.8056 194.9117 0006480  50.2285  39.6294 14.88117629    09"
+    )
+
+    def test_every_model_reads_one_window(self):
+        proc = ScheduleProcessor(self.TLE1, self.TLE2)
+        start = Time("2026-07-16T03:17:30", scale="utc")
+        proc._share_precompute_window(start, start + 2 * u.hour)
+        window = proc.visibility._window
+        assert proc.occultation_visibility._window is window
+        # Whole minutes, widened by max_movement_minutes and an hour
+        assert window["start"].isot == "2026-07-16T01:32:00.000"
+        assert window["step_s"] == 60.0
+        last = window["start"] + (window["n"] - 1) * u.min
+        assert last + 1 * u.min > start + (2 * 60 + 45 + 60) * u.min
+
+    def test_a_model_without_windows_is_skipped(self):
+        proc = ScheduleProcessor.__new__(ScheduleProcessor)
+        proc.visibility = _TableVis(None)
+        proc.max_movement_minutes = 45
+        proc._share_precompute_window(T0, T0 + 1 * u.hour)

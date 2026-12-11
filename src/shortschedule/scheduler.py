@@ -39,7 +39,12 @@ from .models import (  # BAD_NAME_SYMBOLS re-exported for existing imports
 )
 from .nirda import NirdaData
 from .overhead import OverheadTiming
-from .roll import get_best_roll_per_visit, held_roll, request_roll
+from .roll import (
+    gap_tolerable,
+    get_best_roll_per_visit,
+    held_roll,
+    request_roll,
+)
 from .transit import (
     load_ephemerides,
     planet_key,
@@ -1288,6 +1293,37 @@ class ScheduleProcessor:
         """Whether ``target`` is a Gaia source name, ``G`` then digits."""
         return re.fullmatch(r"G\d{6,}", str(target).strip()) is not None
 
+    def _share_precompute_window(self, start: Time, stop: Time) -> None:
+        """Have every visibility model precompute the run's window once.
+
+        The orbit and ephemerides are computed on a one-minute grid from
+        ``start`` (to the whole minute) to ``stop``, widened by
+        ``max_movement_minutes`` and an hour, and shared between the
+        models; every later query on that grid reads its slice instead of
+        computing them again (``Visibility.precompute_window``). Queries
+        off the grid, such as the edges refined to the second, are
+        computed as before. Models without ``precompute_window`` are
+        skipped.
+        """
+        margin = (float(self.max_movement_minutes) + 60.0) * u.min
+        first = Time(start).utc - margin
+        first = Time(first.strftime("%Y-%m-%dT%H:%M:00"), scale="utc")
+        last = Time(stop).utc + margin
+        shared = None
+        done: list[Any] = []
+        for model in (
+            self.visibility,
+            getattr(self, "occultation_visibility", None),
+            getattr(self, "high_priority_adds_visibility", None),
+        ):
+            if not hasattr(model, "precompute_window") or any(
+                model is seen for seen in done
+            ):
+                continue
+            model.precompute_window(first, last, like=shared)
+            shared = shared or model
+            done.append(model)
+
     def _extract_time_window(
         self,
         calendar: ScienceCalendar,
@@ -1416,6 +1452,12 @@ class ScheduleProcessor:
                 summary.get("priority_0_dropped", 0) + dropped
             )
 
+        starts = [s.start_time for v in windowed_visits for s in v.sequences]
+        stops = [s.stop_time for v in windowed_visits for s in v.sequences]
+        if starts:
+            # Where the observations are, not the whole window: a short
+            # calendar in a long window needs only its own minutes.
+            self._share_precompute_window(min(starts), max(stops))
         return ScienceCalendar(
             metadata=calendar.metadata, visits=windowed_visits
         )
@@ -1952,6 +1994,10 @@ class ScheduleProcessor:
         )
         result = deepcopy(calendar)
         self._make_ids_unique(result)
+        starts = [s.start_time for v in result.visits for s in v.sequences]
+        stops = [s.stop_time for v in result.visits for s in v.sequences]
+        if starts:
+            self._share_precompute_window(min(starts), max(stops))
 
         # Requested targets keep the standard keepouts though never main.
         # Built afresh each call from the processor's own overrides, the
@@ -3846,13 +3892,17 @@ class ScheduleProcessor:
     ) -> bool:
         """Check whether a non-visible gap is short enough to tolerate.
 
-        Uses ``get_all_constraints`` at the first non-visible minute to
-        identify which boresight constraint(s) failed, checks the star
-        tracker separately at *roll* (see :meth:`_star_tracker_failed`),
-        then compares the gap length against the matching tolerance
-        (``earthlimb_gap_tolerance`` or ``st_gap_tolerance``). Only the
-        boresight verdicts are read from the first call; the tracker one
-        depends on roll and is taken from the second.
+        A model with a roll table (pandoravisibility >= 2.2.0) is asked for
+        one at *roll* over every minute of the gap, judged by
+        :func:`~shortschedule.roll.gap_tolerable`, the rule the roll
+        search fills gaps by: every minute fails only the Earth limb or the
+        star trackers, and the gap is no longer than the matching
+        tolerance (``earthlimb_gap_tolerance``, ``st_gap_tolerance``, or
+        the smaller when it touches both).
+
+        Otherwise, or with no roll yet, only the first dark minute is read:
+        ``get_all_constraints`` there for the boresight keepouts, and the
+        star trackers at *roll* (see :meth:`_star_tracker_failed`).
 
         If both tolerances are zero (the default), every gap is
         intolerable and this returns False immediately.
@@ -3864,6 +3914,22 @@ class ScheduleProcessor:
             return False
 
         model = visibility or self.visibility
+        if roll is not None and hasattr(model, "get_roll_table"):
+            gap_times = times[gap_start : gap_start + gap_length]
+            try:
+                # No power floor: the roll already met it over the whole
+                # observation, which a few minutes need not repeat.
+                table = model.get_roll_table(
+                    target_coord, gap_times, rolls=roll * u.deg
+                )
+            except Exception as exc:
+                self._print(
+                    f"ERROR: gap check failed at {gap_times[0].isot} for "
+                    f"RA/Dec {target_coord.ra.deg:.4f}/"
+                    f"{target_coord.dec.deg:.4f}, roll {roll}: {exc}"
+                )
+                return False
+            return gap_tolerable(table, 0, st_tol, el_tol)
         try:
             constraints = model.get_all_constraints(
                 target_coord, times[gap_start]

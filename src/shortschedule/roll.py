@@ -306,19 +306,7 @@ def fill_tolerated_gaps(
         return visible
     n_rolls = visible.shape[0]
     blocks = np.asarray(blocks)
-
-    # Why each dark minute is dark: the limb, the trackers, or anything else
-    limb = np.broadcast_to(~table.boresight["earthlimb"], visible.shape)
-    tracker = np.zeros(visible.shape, dtype=bool)
-    if any(
-        c.name == "star_tracker" and c.reaction == "drop"
-        for c in table.criteria
-    ):
-        tracker = ~table.passed["star_tracker"]
-    other_ok = table.visible(relax={"boresight", "star_tracker"})
-    for name, ok in table.boresight.items():
-        if name != "earthlimb":
-            other_ok = other_ok & ok
+    limb, tracker, other_ok = _dark_reasons(table)
 
     # Runs of equal verdict within one block of one roll, over the
     # flattened (roll, minute) array
@@ -343,17 +331,91 @@ def fill_tolerated_gaps(
     any_limb = np.add.reduceat(limb.ravel().astype(int), start) > 0
     any_tracker = np.add.reduceat(tracker.ravel().astype(int), start) > 0
     all_other = np.minimum.reduceat(other_ok.ravel().astype(int), start) > 0
-    limit = np.where(
-        any_limb & any_tracker,
-        min(st_gap_tolerance, earthlimb_gap_tolerance),
-        np.where(
-            any_limb,
-            earthlimb_gap_tolerance,
-            np.where(any_tracker, st_gap_tolerance, -1),
-        ),
+    limit = _gap_limit(
+        any_limb, any_tracker, st_gap_tolerance, earthlimb_gap_tolerance
     )
     fill = ~flat[start] & before & after & all_other & (length <= limit)
     return (flat | np.repeat(fill, length)).reshape(visible.shape)
+
+
+def gap_tolerable(
+    table: Any,
+    row: int,
+    st_gap_tolerance: int,
+    earthlimb_gap_tolerance: int,
+) -> bool:
+    """Whether the dark minutes of a table are one tolerated gap.
+
+    The rule of :func:`fill_tolerated_gaps`, for a table over the gap's
+    minutes alone: every minute fails only the Earth limb or the star
+    trackers, and the gap is no longer than the tolerance that applies.
+    Where the gap sits (inside an observation, or at its end) is the
+    caller's to judge.
+
+    Parameters
+    ----------
+    table : pandoravisibility.roll.RollTable
+        Over the gap's minutes.
+    row : int
+        The roll flown.
+    st_gap_tolerance, earthlimb_gap_tolerance : int
+        Longest tolerated gap in minutes.
+
+    Returns
+    -------
+    bool
+    """
+    limb, tracker, other_ok = _dark_reasons(table)
+    if not other_ok[row].all():
+        return False
+    limit = _gap_limit(
+        limb[row].any(),
+        tracker[row].any(),
+        st_gap_tolerance,
+        earthlimb_gap_tolerance,
+    )
+    return bool(table.sample_weights.size <= limit)
+
+
+def _dark_reasons(table: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Why each (roll, minute) of a table is dark.
+
+    Returns
+    -------
+    limb, tracker, other_ok : np.ndarray
+        (n_rolls, n_minutes) bool: fails the Earth limb; fails the star
+        trackers while they are set to "drop"; passes everything else
+        (every other boresight keepout and "drop" criterion).
+    """
+    shape = (table.roll_degs.size, table.sample_weights.size)
+    limb = np.broadcast_to(~table.boresight["earthlimb"], shape)
+    tracker = np.zeros(shape, dtype=bool)
+    if any(
+        c.name == "star_tracker" and c.reaction == "drop"
+        for c in table.criteria
+    ):
+        tracker = np.broadcast_to(~table.passed["star_tracker"], shape)
+    other_ok = np.broadcast_to(
+        table.visible(relax={"boresight", "star_tracker"}), shape
+    )
+    for name, ok in table.boresight.items():
+        if name != "earthlimb":
+            other_ok = other_ok & ok
+    return limb, tracker, other_ok
+
+
+def _gap_limit(any_limb, any_tracker, st_tolerance, limb_tolerance):
+    """Longest tolerated gap: the smaller tolerance when a gap touches both
+    the limb and the trackers, the one it touches, else -1 (none)."""
+    return np.where(
+        np.logical_and(any_limb, any_tracker),
+        min(st_tolerance, limb_tolerance),
+        np.where(
+            any_limb,
+            limb_tolerance,
+            np.where(any_tracker, st_tolerance, -1),
+        ),
+    )
 
 
 def _table_result(table: Any, row: int) -> dict:
