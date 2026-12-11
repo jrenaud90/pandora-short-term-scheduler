@@ -88,11 +88,11 @@ scheduler = ScheduleProcessor(
     nirda_roi_x=80,  # NIRDA ROI columns (across the dispersion) the trace check counts light in
     nirda_roi_y=256,  # NIRDA ROI rows (along the dispersion) the trace check counts light in
     # What failing each roll criterion does, in order of importance: "drop" makes the failing minutes not visible (a target no roll sees for these alone leaves its visit, with a warning); "warn" only lowers the roll's score and logs a warning when the roll flown fails; "ignore" is "warn" without the warning.
-    power_reaction="drop",  # min_power_frac
-    star_tracker_reaction="drop",  # star-tracker keepouts
-    trace_reaction="warn",  # NIRDA trace keep-out
-    radiator_reaction="warn",  # radiator_sun_min
-    radiator_occultation_reaction="warn",  # occultation_radiator_sun_min
+    power_reaction="drop",  # Roll constraint: min_power_frac
+    star_tracker_reaction="drop",  # Roll constraint: star-tracker keepouts
+    trace_reaction="warn",  # Roll constraint: NIRDA trace keep-out
+    radiator_reaction="warn",  # Roll constraint: radiator_sun_min
+    radiator_occultation_reaction="warn",  # Roll constraint: occultation_radiator_sun_min
     target_list_dir=Path(
         "C:\\", "Gits", "PandoraTargetList_og"
     ),  # PandoraTargetList checkout whose transit ephemerides hold priority-2 observations to their transits; None turns this off
