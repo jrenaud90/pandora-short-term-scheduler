@@ -3982,8 +3982,15 @@ class ScheduleProcessor:
         After trimming, the method attempts to extend neighboring
         sequences to reclaim the freed time (where those neighbors
         are visible).
+
+        A sequence whose best span is under ``min_sequence_duration`` (or
+        that has no visible span) cannot be trimmed to it. With
+        ``drop_priority0`` a priority 0 one is dropped, freeing its time
+        for the growth pass; any other is left unchanged with an error, as
+        it will fly its dark minutes.
         """
         working_cal = deepcopy(calendar)
+        too_dark: set[tuple[str, str]] = set()
 
         # Collect all sequences globally, sorted by start_time.
         all_sequences: list[tuple[str, ObservationSequence]] = []
@@ -4025,7 +4032,31 @@ class ScheduleProcessor:
                 gaps,
                 gap_tolerable,
             )
-            if best_window is None:
+            kept = (
+                0 if best_window is None else best_window[1] - best_window[0]
+            )
+            if self._below_minimum_duration(
+                TimeDelta(kept * 60, format="sec")
+            ):
+                message = (
+                    f"{self._seq_prefix(visit_id, seq)} | VISIBILITY: "
+                    f"{int((~vis_arr).sum())} of {len(vis_arr)} min are not "
+                    "visible, and the longest visible block within the gap "
+                    f"tolerances is {kept} min, under "
+                    f"{self.min_sequence_duration.sec / 60:.0f} min"
+                )
+                if int(seq.priority or 0) == 0 and getattr(
+                    self, "drop_priority0", False
+                ):
+                    too_dark.add((visit_id, seq.id))
+                    self._print(
+                        f"WARNING: {message}. Dropped (drop_priority0)."
+                    )
+                else:
+                    self._print(
+                        f"ERROR: {message}. Left unchanged; it will fly its "
+                        "dark minutes."
+                    )
                 continue
 
             trimmed = self._build_trimmed_sequence(seq, *best_window)
@@ -4070,6 +4101,22 @@ class ScheduleProcessor:
                 trimmed.stop_time,
                 seq.stop_time,
             )
+
+        if too_dark:
+            for visit in working_cal.visits:
+                visit.sequences = [
+                    seq
+                    for seq in visit.sequences
+                    if (visit.id, seq.id) not in too_dark
+                ]
+            working_cal.visits = [
+                visit for visit in working_cal.visits if visit.sequences
+            ]
+            if getattr(self, "gap_report", None):
+                summary = self.gap_report["processing_summary"]
+                summary["priority_0_dropped"] = summary.get(
+                    "priority_0_dropped", 0
+                ) + len(too_dark)
 
         return working_cal
 

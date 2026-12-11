@@ -9,6 +9,7 @@ Covers:
 
 # Third-party
 import numpy as np
+import pytest
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.time import Time, TimeDelta
@@ -436,8 +437,9 @@ class TestTrimToLongestVisibleBlock:
         assert abs((out.start_time - expected_start).sec) < 1
         assert abs((out.stop_time - expected_stop).sec) < 1
 
-    def test_entirely_non_visible_skipped(self):
-        """Entirely non-visible sequence is left as-is."""
+    def test_entirely_non_visible_skipped(self, capsys):
+        """Entirely non-visible priority 1 sequence is left as-is, with an
+        error."""
         pattern = np.zeros(30, dtype=bool)
         dummy = DummyVisibilityPattern("L1", "L2", pattern=pattern)
         proc = self._make_processor(dummy)
@@ -449,9 +451,11 @@ class TestTrimToLongestVisibleBlock:
         out = result.visits[0].sequences[0]
         assert out.start_time == seq.start_time
         assert out.stop_time == seq.stop_time
+        assert "30 of 30 min are not visible" in capsys.readouterr().out
 
-    def test_skip_if_longest_block_too_short(self):
-        """If longest visible block < min_sequence_duration, skip."""
+    def test_skip_if_longest_block_too_short(self, capsys):
+        """If longest visible block < min_sequence_duration, a priority 1
+        sequence is left unchanged and the dark minutes are reported."""
         # 20-min seq, only 5 min visible -> too short (min is 8)
         pattern = np.zeros(20, dtype=bool)
         pattern[5:10] = True  # 5-min visible block
@@ -466,6 +470,70 @@ class TestTrimToLongestVisibleBlock:
         # Should be unchanged since longest visible block < 8 min
         assert out.start_time == seq.start_time
         assert out.stop_time == seq.stop_time
+        printed = capsys.readouterr().out
+        assert "ERROR" in printed
+        assert "15 of 20 min are not visible" in printed
+        assert "longest visible block within the gap tolerances is 5 min" in (
+            printed
+        )
+
+    @pytest.mark.parametrize("drop_priority0", [True, False])
+    def test_short_block_priority0(self, drop_priority0, capsys):
+        """A priority 0 sequence too dark to trim is dropped with
+        drop_priority0 (its visit too, once empty), else kept."""
+        pattern = np.zeros(20, dtype=bool)
+        pattern[0:7] = True  # 7 visible, then a 13-min dark tail
+        dummy = DummyVisibilityPattern("L1", "L2", pattern=pattern)
+        proc = self._make_processor(dummy)
+        proc.drop_priority0 = drop_priority0
+
+        filler = _make_seq("s1", "F", start_min=0, duration_min=20)
+        filler.priority = 0
+        later = _make_seq("s2", "T", start_min=30, duration_min=20)
+        cal = ScienceCalendar(
+            metadata={},
+            visits=[
+                Visit(id="v1", sequences=[filler]),
+                Visit(id="v2", sequences=[later]),
+            ],
+        )
+        result = proc._trim_to_longest_visible_block(cal)
+
+        ids = [s.id for v in result.visits for s in v.sequences]
+        printed = capsys.readouterr().out
+        summary = proc.gap_report["processing_summary"]
+        if drop_priority0:
+            assert ids == ["s2"]
+            assert [v.id for v in result.visits] == ["v2"]
+            assert "Dropped (drop_priority0)" in printed
+            assert summary["priority_0_dropped"] == 1
+        else:
+            assert ids == ["s1", "s2"]
+            assert "ERROR" in printed
+            assert "priority_0_dropped" not in summary
+        # The input calendar is untouched
+        assert [s.id for v in cal.visits for s in v.sequences] == ["s1", "s2"]
+
+    def test_trim_then_drop_in_one_pass(self, capsys):
+        """A trimmed observation followed by one too dark to trim: the first
+        is trimmed, the second (priority 0) dropped."""
+        pattern = np.ones(60, dtype=bool)
+        pattern[0:5] = False  # s1: dark head, then 15 visible
+        pattern[30:43] = False  # s2: 13 dark, then 7 visible
+        dummy = DummyVisibilityPattern("L1", "L2", pattern=pattern)
+        proc = self._make_processor(dummy)
+        proc.drop_priority0 = True
+
+        first = _make_seq("s1", "T", start_min=0, duration_min=20)
+        filler = _make_seq("s2", "F", start_min=30, duration_min=20)
+        filler.priority = 0
+        cal = _make_calendar([first, filler])
+        result = proc._trim_to_longest_visible_block(cal)
+
+        out = result.visits[0].sequences
+        assert [s.id for s in out] == ["s1"]
+        assert out[0].start_time == first.start_time + 5 * u.min
+        assert "Dropped (drop_priority0)" in capsys.readouterr().out
 
     def test_prev_seq_extended_forward(self):
         """Previous sequence extends into freed gap at start."""
