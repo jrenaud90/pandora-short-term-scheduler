@@ -39,7 +39,7 @@ from .models import (  # BAD_NAME_SYMBOLS re-exported for existing imports
 )
 from .nirda import NirdaData
 from .overhead import OverheadTiming
-from .roll import get_best_roll_per_visit
+from .roll import get_best_roll_per_visit, held_roll, request_roll
 from .transit import (
     load_ephemerides,
     planet_key,
@@ -1522,13 +1522,6 @@ class ScheduleProcessor:
         visit_after = layout["visit_after"]
         minute_index = np.arange(n_minutes)
 
-        def _roll_in(target, visit, template):
-            # One roll per target per visit: the one it already flies there.
-            for seq in visit.sequences:
-                if seq.target == target:
-                    return seq.roll
-            return template.roll
-
         # Each candidate's source visit: the one with the most minutes of
         # it among those where it is priority 1/2, the earlier on a tie.
         # Target -> ((seconds, -visit index), template observation, visit).
@@ -1588,7 +1581,7 @@ class ScheduleProcessor:
                 need = (visit_before == k) | (visit_after == k)
                 if not need.any():
                     continue
-                roll = _roll_in(target, visit, template)
+                roll = held_roll(visit, target, default=template.roll)
                 if roll not in at_roll:
                     visible = np.asarray(
                         model.get_visibility(
@@ -1713,7 +1706,7 @@ class ScheduleProcessor:
                 seq.start_time = times[start]
                 seq.stop_time = times[stop]
                 seq.priority = 1 if has_transit else 0
-                seq.roll = _roll_in(target, host, template)
+                seq.roll = held_roll(host, target, default=template.roll)
                 seq.is_main = any(
                     s.is_main for s in host.sequences if s.target == target
                 )
@@ -2127,15 +2120,6 @@ class ScheduleProcessor:
             closer_before = start - spans[prev_k, 1] <= spans[next_k, 0] - stop
             return originals[prev_k if closer_before else next_k][0]
 
-        def _roll_in(visit: Visit | None) -> float | None:
-            # One roll per target per visit: the one it flies there already.
-            for seq in visit.sequences if visit is not None else ():
-                if self._clean_name(seq.target) == self._clean_name(
-                    request.target
-                ):
-                    return seq.roll
-            return None
-
         slots: list[tuple[int, int, float | None]] = []
         if last > first and usable[first:last].any():
             middle = window[0] + (window[1] - window[0]) / 2
@@ -2147,7 +2131,9 @@ class ScheduleProcessor:
             # the window's other usable minutes.
             rolls = np.full(last - first, np.nan)
             for m in np.flatnonzero(candidate):
-                existing = _roll_in(_host(first + m, first + m + 1))
+                existing = held_roll(
+                    _host(first + m, first + m + 1), request.target
+                )
                 if existing is not None:
                     rolls[m] = existing
             searched = candidate & np.isnan(rolls)
@@ -2342,29 +2328,17 @@ class ScheduleProcessor:
     def _request_roll(
         self, coord: SkyCoord, times: Any, label: str
     ) -> float | None:
-        """The roll the search picks for ``coord`` over ``times``.
-
-        None when ``times`` is empty or no roll sees the target. A roll
-        failing the NIRDA trace check is kept, with a warning.
-        """
-        if len(times) == 0:
-            return None
-        result = self.visibility.get_visibility(
+        """:func:`~shortschedule.roll.request_roll` with this run's model
+        and settings."""
+        return request_roll(
+            self.visibility,
             coord,
             times,
-            optimize_roll=True,
-            roll_step=self.roll_step * u.deg,
+            roll_step=self.roll_step,
             min_power_frac=self.min_power_frac,
+            log=self._print,
+            label=label,
         )
-        roll = float(np.atleast_1d(result["roll_deg"])[0])
-        if not np.isfinite(roll):
-            return None
-        if not bool(np.atleast_1d(result.get("trace_ok", True))[0]):
-            self._print(
-                f"WARNING: ADD: {label}: roll {roll:.1f} deg fails the NIRDA "
-                "trace check (no passing roll sees the target); kept."
-            )
-        return roll
 
     def _request_slots(
         self,
@@ -3178,10 +3152,12 @@ class ScheduleProcessor:
                     self, "_occultation_override_names", frozenset()
                 ),
                 growth_margin_minutes=self.max_movement_minutes,
+                st_gap_tolerance=self.st_gap_tolerance,
+                earthlimb_gap_tolerance=self.earthlimb_gap_tolerance,
             )
             blocked = set()
             for target, result in visit_rolls.items():
-                contamination = result.get("trace_contamination", np.nan)
+                trace_score = result.get("trace_score", np.nan)
                 self._print(
                     f"  Visit {visit.id} / {target}: roll "
                     f"{result['roll_deg']:.1f} deg, "
@@ -3189,21 +3165,23 @@ class ScheduleProcessor:
                     f"{int(result['scheduled'].sum())} scheduled minutes "
                     "visible"
                     + (
-                        f", trace contamination {contamination:.1e}"
-                        if np.isfinite(contamination)
+                        f", trace score {trace_score:.2f}"
+                        if np.isfinite(trace_score)
                         else ""
                     )
                 )
                 if result["trace_blocked"]:
+                    best_score = result.get("trace_best_score", np.nan)
                     failure = (
                         f"Visit {visit.id} / {target}: every roll that sees "
-                        "it fails the NIRDA trace check (tolerance "
-                        f"{self.visibility.trace_contamination_tol:g}); "
-                        f"best ranked roll {result['roll_deg']:.1f} deg "
-                        f"has contamination {contamination:.1e}, the "
-                        "cleanest roll "
-                        f"{result['trace_min_roll_deg']:.1f} deg has "
-                        f"{result['trace_min_contamination']:.1e}"
+                        "it fails the NIRDA trace keepout; flying "
+                        f"{result['roll_deg']:.1f} deg"
+                        + (
+                            f", best trace score {best_score:.2f} at "
+                            f"{result['trace_best_roll_deg']:.1f} deg"
+                            if np.isfinite(best_score)
+                            else ""
+                        )
                     )
                     if getattr(
                         self, "drop_observations_based_on_trace", False

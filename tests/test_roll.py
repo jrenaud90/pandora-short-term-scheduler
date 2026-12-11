@@ -1,19 +1,26 @@
-"""Tests for get_best_roll_per_visit.
+"""Tests for the roll module: get_best_roll_per_visit and its helpers.
 
 The search is pandoravisibility's; what is tested here is the visit rule
 built around it: one call per target per visit, which minutes are scored
-and how much each counts, which keepout model applies, and that the roll
-lands on every sequence of the target.
+and how much each counts, which keepout model applies, which gaps count as
+visible, and that the roll lands on every sequence of the target.
 """
 
 # Third-party
 import numpy as np
 from astropy import units as u
+from astropy.coordinates import SkyCoord
 from astropy.time import Time
+from pandoravisibility import Visibility
+from pandoravisibility.roll import RollCriterion, RollTable, select_roll
 
 # First-party/Local
 from shortschedule.models import ObservationSequence, Visit
-from shortschedule.roll import get_best_roll_per_visit
+from shortschedule.roll import (
+    fill_tolerated_gaps,
+    get_best_roll_per_visit,
+    held_roll,
+)
 
 T0 = Time("2026-07-16T00:00:00", scale="utc")
 
@@ -205,3 +212,121 @@ def test_occultation_model_only_for_a_target_that_is_not_main():
         seq.is_main = True
     get_best_roll_per_visit(main, nominal, occultation_visibility=strict)
     assert (len(nominal.calls), len(strict.calls)) == (1, 0)
+
+
+# =====================================================================
+# The roll table path (pandoravisibility >= 2.2.0)
+# =====================================================================
+TLE1 = "1 67395U 80229J   26196.69732639  .00000000  00000-0  37770-3 0    00"
+TLE2 = "2 67395  97.8056 194.9117 0006480  50.2285  39.6294 14.88117629    09"
+
+
+def _gap_table(limb=(), tracker=(), sun=(), radiator=(), n=30, warn=()):
+    """A one-roll table over ``n`` minutes failing the given minutes."""
+    shape = (1, n)
+
+    def failing(minutes):
+        ok = np.ones(n, dtype=bool)
+        ok[list(minutes)] = False
+        return ok
+
+    criteria = [
+        RollCriterion(
+            name, False, 0.0, "warn" if name in warn else "drop", None
+        )
+        for name in ("star_tracker", "radiator")
+    ]
+    passed = {
+        "star_tracker": failing(tracker)[np.newaxis],
+        "radiator": failing(radiator)[np.newaxis],
+    }
+    return RollTable(
+        roll_degs=np.array([0.0]),
+        sample_weights=np.ones(n, dtype=int),
+        boresight={
+            "moon": np.ones(n, dtype=bool),
+            "sun": failing(sun),
+            "earthlimb": failing(limb),
+        },
+        criteria=criteria,
+        metric={name: np.zeros(shape) for name in passed},
+        passed=passed,
+        score={name: np.ones(shape) for name in passed},
+        evaluated={name: np.ones(1, dtype=bool) for name in passed},
+        tracker_ok=[passed["star_tracker"], passed["star_tracker"]],
+        solar=np.ones(shape),
+    )
+
+
+def _filled(table, blocks=None, st=16, limb=6):
+    blocks = np.zeros(table.sample_weights.size) if blocks is None else blocks
+    return fill_tolerated_gaps(table, table.visible(), blocks, st, limb)[0]
+
+
+def test_limb_and_tracker_gaps_up_to_their_tolerance_are_filled():
+    assert _filled(_gap_table(limb=range(5, 11))).all()
+    assert not _filled(_gap_table(limb=range(5, 12)))[5:12].any()
+    assert _filled(_gap_table(tracker=range(5, 21))).all()
+    assert not _filled(_gap_table(tracker=range(5, 22)))[5:22].any()
+
+
+def test_a_gap_touching_both_takes_the_smaller_tolerance():
+    assert _filled(_gap_table(limb=[5, 6], tracker=[7, 8, 9, 10])).all()
+    mixed = _gap_table(limb=[5, 6], tracker=[7, 8, 9, 10, 11])
+    assert not _filled(mixed)[5:12].any()
+
+
+def test_other_failures_and_edges_are_never_tolerated():
+    # The Sun, or a radiator set to "drop", inside the gap
+    assert not _filled(_gap_table(limb=[5, 6], sun=[6]))[5:7].any()
+    assert not _filled(_gap_table(tracker=[5, 6], radiator=[6]))[5:7].any()
+    # A radiator that only warns leaves the minute visible
+    assert _filled(_gap_table(radiator=[6], warn={"radiator"})).all()
+    # A gap at either end of a block is not inside an observation
+    blocks = np.repeat([0, 1], 15)
+    table = _gap_table(limb=[0, 1, 13, 14, 15, 16])
+    filled = _filled(table, blocks)
+    assert not filled[[0, 1, 13, 14, 15, 16]].any()
+    # Zero tolerances fill nothing
+    assert not _filled(_gap_table(limb=[5]), st=0, limb=0)[5]
+
+
+def test_the_table_path_holds_the_roll_select_roll_picks():
+    """A real model: the roll held is select_roll's on the filled table,
+    and the visibility reported is the raw one at that roll."""
+    model = Visibility(TLE1, TLE2, use_trace_sweep=False)
+    visit = Visit(
+        "v1",
+        [_make_seq("s1", "A", 0, 300, ra=300.0, dec=10.0)],
+    )
+    result = get_best_roll_per_visit(
+        visit,
+        model,
+        roll_step=5.0,
+        st_gap_tolerance=16,
+        earthlimb_gap_tolerance=6,
+    )["A"]
+    times = T0 + np.arange(300) * u.min
+    table = model.get_roll_table(
+        SkyCoord(300.0, 10.0, unit="deg"),
+        times,
+        roll_step=5 * u.deg,
+        weights=np.ones(300, dtype=int),
+    )
+    usable = fill_tolerated_gaps(table, table.visible(), np.zeros(300), 16, 6)
+    row = select_roll(table, usable, model.roll_duration_tolerance)
+    assert row is not None
+    assert result["roll_deg"] == (table.roll_degs[row] + 180) % 360 - 180
+    assert visit.sequences[0].roll == result["roll_deg"]
+    np.testing.assert_array_equal(result["visible"], table.visible()[row])
+    assert result["n_scheduled_visible"] == result["visible"].sum()
+    assert result["trace_blocked"] is False
+    assert np.isfinite(result["roll_score"])
+
+
+def test_held_roll_matches_cleaned_names():
+    visit = Visit("v1", [_make_seq("s1", "HD 1", 0, 10)])
+    visit.sequences[0].roll = 12.0
+    assert held_roll(visit, "HD_1") == 12.0
+    assert held_roll(visit, "HD 2", default=-1.0) == -1.0
+    assert held_roll(None, "HD 1") is None
