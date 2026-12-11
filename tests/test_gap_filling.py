@@ -1265,6 +1265,7 @@ class _TableVis:
 
     def get_roll_table(self, coord, times, *, rolls=None, **kwargs):
         self.asked.append((len(times), rolls))
+        self.kwargs = kwargs
         return self.table
 
 
@@ -1287,6 +1288,59 @@ class TestGapToleranceFromTheTable:
         proc = self._processor(_gap_table(limb=range(4), n=4))
         assert self._tolerable(proc, 4) is True
         assert proc.visibility.asked == [(4, 12.0 * u.deg)]
+        assert proc.visibility.kwargs == {"prune": False}
+
+    def test_a_tracker_gap_is_judged_on_every_later_criterion(self):
+        """A real model with the radiator set to "drop": the trackers fail
+        every gap minute, the radiator is clear, so the gap is tolerated.
+        A pruned table would stop at the trackers and read the radiator as
+        failed."""
+        from pandoravisibility import Visibility
+
+        tle1 = (
+            "1 67395U 80229J   26196.69732639  .00000000  00000-0  "
+            "37770-3 0    00"
+        )
+        tle2 = (
+            "2 67395  97.8056 194.9117 0006480  50.2285  39.6294 "
+            "14.88117629    09"
+        )
+        model = Visibility(
+            tle1,
+            tle2,
+            use_trace_sweep=False,
+            radiator_sun_min=60 * u.deg,
+            roll_reactions={"radiator": "drop"},
+        )
+        coord = SkyCoord(10, 20, frame="icrs", unit="deg")
+        times = (
+            Time("2026-07-16T00:00:00", scale="utc") + np.arange(600) * u.min
+        )
+        # A roll and a run of minutes where only the trackers fail
+        for roll in range(0, 360, 10):
+            vis = model.get_visibility(coord, times, roll=roll * u.deg)
+            dark = ~vis["visible"] & vis["boresight_visible"]
+            angle = model.get_radiator_sun_angle(
+                coord, times, roll=roll * u.deg
+            )
+            ok = dark & (angle > 70)
+            runs = np.flatnonzero(np.diff(np.r_[0, ok.astype(int), 0]))
+            starts, stops = runs[::2], runs[1::2]
+            long_enough = np.flatnonzero(stops - starts >= 3)
+            if long_enough.size:
+                start = int(starts[long_enough[0]])
+                length = int(min(stops[long_enough[0]] - start, 10))
+                break
+        else:
+            raise AssertionError("no tracker-only gap found")
+        proc = ScheduleProcessor.__new__(ScheduleProcessor)
+        proc.visibility = model
+        proc.earthlimb_gap_tolerance = 0
+        proc.st_gap_tolerance = 16
+        assert (
+            proc._is_gap_tolerable(coord, times, start, length, roll=roll)
+            is True
+        )
 
     def test_a_later_minute_failing_the_sun_is_never_tolerated(self):
         """The first dark minute alone would have said limb."""

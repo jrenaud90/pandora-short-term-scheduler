@@ -3918,9 +3918,12 @@ class ScheduleProcessor:
             gap_times = times[gap_start : gap_start + gap_length]
             try:
                 # No power floor: the roll already met it over the whole
-                # observation, which a few minutes need not repeat.
+                # observation, which a few minutes need not repeat. Not
+                # pruned: every gap minute is dark, so pruning would stop
+                # at the first failing "drop" criterion and leave the
+                # later ones (the radiator) reading as failed.
                 table = model.get_roll_table(
-                    target_coord, gap_times, rolls=roll * u.deg
+                    target_coord, gap_times, rolls=roll * u.deg, prune=False
                 )
             except Exception as exc:
                 self._print(
